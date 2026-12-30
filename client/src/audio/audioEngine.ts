@@ -34,6 +34,13 @@ interface MemberChannelBinding {
   activeNoteExpansions: Map<number, number[]>; // incomingNote -> synth notes
 }
 
+interface AccompanimentChannelBinding {
+  midiChannel: number;
+  gmProgram: number;
+  isDrum: boolean;
+  fallbackInstrument: FfxivInstrumentId;
+}
+
 type StatusListener = (info: SoundFontInfo) => void;
 
 export class MuseAudioEngine {
@@ -54,6 +61,9 @@ export class MuseAudioEngine {
 
   // Member -> MIDI channel binding & mixer state
   private readonly bindings = new Map<string, MemberChannelBinding>();
+  private readonly accompanimentBindings = new Map<string, AccompanimentChannelBinding>();
+  private accompanimentVolume = 0.65;
+  private accompanimentMuted = false;
   private readonly mixer = new Map<string, MemberMixerState>();
   private readonly activityLevels = new Map<string, number>();
   private usedChannels = new Set<number>();
@@ -292,6 +302,9 @@ export class MuseAudioEngine {
       this.applyInstrumentToChannel(binding);
       this.applyMixerToMember(memberId);
     }
+    for (const [trackKey, acc] of this.accompanimentBindings.entries()) {
+      this.applyAccompanimentChannel(trackKey, acc);
+    }
   }
 
   removeMember(memberId: string): void {
@@ -500,6 +513,118 @@ export class MuseAudioEngine {
       }
     }
     return out;
+  }
+
+  // ---------- Isolated Local Score Accompaniment Channels ----------
+
+  private ensureAccompanimentBinding(
+    trackKey: string,
+    gmProgram: number,
+    isDrum: boolean,
+    fallbackInstrument: FfxivInstrumentId
+  ): AccompanimentChannelBinding {
+    let binding = this.accompanimentBindings.get(trackKey);
+    if (!binding) {
+      const midiChannel = this.allocateMidiChannel();
+      binding = { midiChannel, gmProgram, isDrum, fallbackInstrument };
+      this.accompanimentBindings.set(trackKey, binding);
+      this.applyAccompanimentChannel(trackKey, binding);
+    } else if (binding.gmProgram !== gmProgram || binding.isDrum !== isDrum) {
+      binding.gmProgram = gmProgram;
+      binding.isDrum = isDrum;
+      binding.fallbackInstrument = fallbackInstrument;
+      this.applyAccompanimentChannel(trackKey, binding);
+    }
+    return binding;
+  }
+
+  private applyAccompanimentChannel(trackKey: string, binding: AccompanimentChannelBinding): void {
+    const eff = this.accompanimentMuted ? 0 : this.accompanimentVolume;
+    if (this.synth) {
+      const ch = this.synth.midiChannels[binding.midiChannel];
+      try {
+        ch?.setDrums(binding.isDrum);
+        if (!binding.isDrum) {
+          this.synth.programChange(binding.midiChannel, Math.max(0, Math.min(127, binding.gmProgram)));
+        }
+        ch?.setSystemParameter('isMuted', eff === 0);
+        ch?.setSystemParameter('gain', eff);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.fallback) {
+      this.fallback.setChannelVolume(`__acc_${trackKey}`, eff);
+    }
+  }
+
+  setAccompanimentVolume(vol: number): void {
+    this.accompanimentVolume = Math.max(0, Math.min(1.25, vol));
+    for (const [trackKey, binding] of this.accompanimentBindings.entries()) {
+      this.applyAccompanimentChannel(trackKey, binding);
+    }
+  }
+
+  setAccompanimentMuted(muted: boolean): void {
+    this.accompanimentMuted = muted;
+    for (const [trackKey, binding] of this.accompanimentBindings.entries()) {
+      this.applyAccompanimentChannel(trackKey, binding);
+    }
+    if (muted) {
+      this.allAccompanimentNotesOff();
+    }
+  }
+
+  noteOnAccompaniment(
+    trackKey: string,
+    gmProgram: number,
+    isDrum: boolean,
+    fallbackInstrument: FfxivInstrumentId,
+    midiNote: number,
+    velocity: number
+  ): void {
+    if (this.accompanimentMuted || this.accompanimentVolume <= 0.001) return;
+    if (!this.ctx) {
+      void this.ensureInitialized();
+      return;
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    const binding = this.ensureAccompanimentBinding(trackKey, gmProgram, isDrum, fallbackInstrument);
+    const note = Math.max(0, Math.min(127, Math.round(midiNote)));
+    const vel = Math.max(1, Math.min(127, Math.round(velocity)));
+
+    if (this.synth && this.sfInfo.status === 'sf2') {
+      this.synth.noteOn(binding.midiChannel, note, vel);
+    } else if (this.fallback) {
+      this.fallback.noteOn(`__acc_${trackKey}`, fallbackInstrument, note, vel);
+    }
+  }
+
+  noteOffAccompaniment(trackKey: string, midiNote: number): void {
+    const binding = this.accompanimentBindings.get(trackKey);
+    if (!binding) return;
+    const note = Math.max(0, Math.min(127, Math.round(midiNote)));
+    if (this.synth && this.sfInfo.status === 'sf2') {
+      this.synth.noteOff(binding.midiChannel, note);
+    } else if (this.fallback) {
+      this.fallback.noteOff(`__acc_${trackKey}`, note);
+    }
+  }
+
+  allAccompanimentNotesOff(): void {
+    for (const [trackKey, binding] of this.accompanimentBindings.entries()) {
+      if (this.synth) {
+        try {
+          this.synth.controllerChange(binding.midiChannel, 64, 0);
+          this.synth.controllerChange(binding.midiChannel, 123, 0);
+        } catch {
+          // ignore
+        }
+      }
+      this.fallback?.allNotesOff(`__acc_${trackKey}`);
+    }
   }
 
   // ---------- Recording ----------

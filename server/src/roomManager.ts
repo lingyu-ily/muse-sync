@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import {
+  buildScoreSteps,
+  computeSyncedScorePositionMs,
+  createDefaultPlaybackState,
   getInstrument,
+  getLoopBoundsMs,
   isValidInstrumentId,
   type ChatMessage,
   type CountInState,
@@ -8,10 +12,15 @@ import {
   type MemberRole,
   type MemberState,
   type MetronomeState,
+  type ParsedScore,
   type ReadyCheckState,
   type RoomFullState,
+  type RoomScoreItem,
+  type RoomScorePlaybackState,
+  type RoomScoreState,
   type RoomSettings,
   type RoomSummary,
+  type ScoreTransportCommand,
 } from '@muse-sync/shared';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -31,6 +40,7 @@ const MEMBER_COLORS = [
 ];
 
 const MAX_CHAT_HISTORY = 100;
+const MAX_SCORES_PER_ROOM = 12;
 const READY_CHECK_DURATION_MS = 20_000;
 const EMPTY_ROOM_TTL_MS = 60_000;
 
@@ -59,6 +69,10 @@ interface InternalRoom {
   readyCheck: ReadyCheckState | null;
   readyCheckTimer: ReturnType<typeof setTimeout> | null;
   chatHistory: ChatMessage[];
+  scoreQueue: RoomScoreItem[];
+  scoreData: Map<string, ParsedScore>;
+  scorePlayback: RoomScorePlaybackState;
+  scoreTrackAssignments: Map<string, string[]>;
   createdAt: number;
   emptySince: number | null;
   nextColorIndex: number;
@@ -208,6 +222,10 @@ export class RoomManager {
       readyCheck: null,
       readyCheckTimer: null,
       chatHistory: [],
+      scoreQueue: [],
+      scoreData: new Map(),
+      scorePlayback: createDefaultPlaybackState(),
+      scoreTrackAssignments: new Map(),
       createdAt: Date.now(),
       emptySince: Date.now(),
       nextColorIndex: 0,
@@ -312,6 +330,8 @@ export class RoomManager {
     if (!member) return { roomEmpty: room.members.size === 0 };
 
     room.members.delete(memberId);
+    room.scoreTrackAssignments.delete(memberId);
+    delete room.scorePlayback.stepReadyMembers[memberId];
 
     if (room.readyCheck && room.readyCheck.active) {
       delete room.readyCheck.responses[memberId];
@@ -329,11 +349,15 @@ export class RoomManager {
     if (room.members.size === 0) {
       room.emptySince = Date.now();
       room.metronome.enabled = false;
+      room.scorePlayback.isPlaying = false;
+      room.scorePlayback.stepReadyMembers = {};
       if (room.readyCheckTimer) {
         clearTimeout(room.readyCheckTimer);
         room.readyCheckTimer = null;
       }
       room.readyCheck = null;
+    } else if (room.scorePlayback.mode === 'room_wait') {
+      this.maybeAdvanceRoomWaitStep(room);
     }
 
     const sysText = newHost
@@ -392,6 +416,13 @@ export class RoomManager {
 
     if (member.role === role) return null;
     member.role = role;
+    if (role === 'listener') {
+      room.scoreTrackAssignments.delete(memberId);
+      delete room.scorePlayback.stepReadyMembers[memberId];
+      if (room.scorePlayback.mode === 'room_wait') {
+        this.maybeAdvanceRoomWaitStep(room);
+      }
+    }
     const systemMessage = this.makeSystemMessage(
       `${member.nickname} 切換身分為${role === 'listener' ? '「聽眾」' : '「演奏者」'}`
     );
@@ -485,6 +516,11 @@ export class RoomManager {
     if (!target) return { ok: false, message: '找不到目標成員' };
 
     room.members.delete(targetId);
+    room.scoreTrackAssignments.delete(targetId);
+    delete room.scorePlayback.stepReadyMembers[targetId];
+    if (room.scorePlayback.mode === 'room_wait') {
+      this.maybeAdvanceRoomWaitStep(room);
+    }
     const systemMessage = this.makeSystemMessage(`${target.nickname} 已被房主移出房間`);
     this.pushChat(room, systemMessage);
     return { ok: true, kicked: target, systemMessage };
@@ -669,6 +705,501 @@ export class RoomManager {
     return member;
   }
 
+  // ---------- Room Ephemeral Score Queue, Track Assignment & Sync ----------
+
+  canControlScore(codeRaw: string, memberId: string): boolean {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return false;
+    return member.isHost || room.scorePlayback.allowAllControl;
+  }
+
+  getScoreState(codeRaw: string): RoomScoreState | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    return room ? this.toScoreState(room) : null;
+  }
+
+  getParsedScore(codeRaw: string, scoreId: string): ParsedScore | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    return room?.scoreData.get(scoreId) ?? null;
+  }
+
+  addScoreItem(
+    codeRaw: string,
+    memberId: string,
+    item: RoomScoreItem,
+    parsed: ParsedScore | null
+  ):
+    | { ok: true; scoreState: RoomScoreState; systemMessage: ChatMessage }
+    | { ok: false; code: string; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) {
+      return { ok: false, code: 'ROOM_NOT_FOUND', message: '找不到房間或成員資訊' };
+    }
+    if (!member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, code: 'FORBIDDEN', message: '目前僅限房主上傳樂譜（房主可在曲單設定開放全員上傳）' };
+    }
+    if (room.scoreQueue.length >= MAX_SCORES_PER_ROOM) {
+      return {
+        ok: false,
+        code: 'QUEUE_FULL',
+        message: `單一房間最多可暫存 ${MAX_SCORES_PER_ROOM} 首樂譜，請先移除舊曲目`,
+      };
+    }
+
+    room.scoreQueue.push(item);
+    if (parsed) {
+      room.scoreData.set(item.id, parsed);
+    }
+
+    // Auto-activate if no score is currently active and this score is ready
+    if (item.status === 'ready' && !room.scorePlayback.activeScoreId) {
+      this.activateScoreInternal(room, item.id);
+    }
+
+    const actionText = item.status === 'parsing' ? '上傳了 PDF 樂譜（正在 OMR 辨識中）' : '上傳了樂譜';
+    const systemMessage = this.makeSystemMessage(`${member.nickname} ${actionText}：「${item.title}」`);
+    this.pushChat(room, systemMessage);
+
+    return { ok: true, scoreState: this.toScoreState(room), systemMessage };
+  }
+
+  updateScoreItemStatus(
+    codeRaw: string,
+    scoreId: string,
+    patch: Partial<RoomScoreItem>,
+    parsed?: ParsedScore | null
+  ): { item: RoomScoreItem; scoreState: RoomScoreState; systemMessage?: ChatMessage } | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    if (!room) return null;
+    const item = room.scoreQueue.find((s) => s.id === scoreId);
+    if (!item) return null;
+
+    Object.assign(item, patch);
+    if (parsed) {
+      room.scoreData.set(scoreId, parsed);
+      item.durationMs = parsed.durationMs;
+      item.totalMeasures = parsed.totalMeasures;
+      item.trackCount = parsed.tracks.length;
+      if (parsed.title) item.title = parsed.title;
+    }
+
+    let systemMessage: ChatMessage | undefined;
+    if (patch.status === 'ready') {
+      if (!room.scorePlayback.activeScoreId) {
+        this.activateScoreInternal(room, scoreId);
+      }
+      systemMessage = this.makeSystemMessage(
+        `PDF 樂譜「${item.title}」辨識完成（共 ${item.totalMeasures} 小節、${item.trackCount} 條音軌）`
+      );
+      this.pushChat(room, systemMessage);
+    } else if (patch.status === 'error') {
+      systemMessage = this.makeSystemMessage(
+        `樂譜「${item.title}」解析失敗：${item.errorMessage ?? '無法辨識'}`
+      );
+      this.pushChat(room, systemMessage);
+    }
+
+    return { item: { ...item }, scoreState: this.toScoreState(room), systemMessage };
+  }
+
+  selectScore(
+    codeRaw: string,
+    memberId: string,
+    scoreId: string
+  ): { ok: true; scoreState: RoomScoreState; systemMessage: ChatMessage } | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return { ok: false, message: '房間或成員不存在' };
+    if (!member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, message: '目前僅限房主切換樂譜' };
+    }
+    const item = room.scoreQueue.find((s) => s.id === scoreId);
+    if (!item || item.status !== 'ready' || !room.scoreData.has(scoreId)) {
+      return { ok: false, message: '找不到該樂譜或樂譜尚未解析完成' };
+    }
+
+    this.activateScoreInternal(room, scoreId);
+    const systemMessage = this.makeSystemMessage(`${member.nickname} 切換當前樂譜為「${item.title}」`);
+    this.pushChat(room, systemMessage);
+    return { ok: true, scoreState: this.toScoreState(room), systemMessage };
+  }
+
+  removeScore(
+    codeRaw: string,
+    memberId: string,
+    scoreId: string
+  ): { ok: true; scoreState: RoomScoreState; systemMessage: ChatMessage } | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return { ok: false, message: '房間或成員不存在' };
+    if (!member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, message: '目前僅限房主移除樂譜' };
+    }
+    const idx = room.scoreQueue.findIndex((s) => s.id === scoreId);
+    if (idx === -1) return { ok: false, message: '找不到此樂譜' };
+
+    const [removed] = room.scoreQueue.splice(idx, 1);
+    room.scoreData.delete(scoreId);
+
+    if (room.scorePlayback.activeScoreId === scoreId) {
+      const nextReady = room.scoreQueue.find((s) => s.status === 'ready');
+      if (nextReady) {
+        this.activateScoreInternal(room, nextReady.id);
+      } else {
+        const allowAllControl = room.scorePlayback.allowAllControl;
+        room.scorePlayback = { ...createDefaultPlaybackState(), allowAllControl };
+        room.scoreTrackAssignments.clear();
+      }
+    }
+
+    const systemMessage = this.makeSystemMessage(`${member.nickname} 從曲單移除了「${removed.title}」`);
+    this.pushChat(room, systemMessage);
+    return { ok: true, scoreState: this.toScoreState(room), systemMessage };
+  }
+
+  setScorePermissions(
+    codeRaw: string,
+    actorId: string,
+    allowAllControl: boolean
+  ): { ok: true; playback: RoomScorePlaybackState; systemMessage: ChatMessage } | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const actor = room?.members.get(actorId);
+    if (!room || !actor) return { ok: false, message: '房間或成員不存在' };
+    if (!actor.isHost) return { ok: false, message: '僅有房主可以變更樂譜權限設定' };
+
+    room.scorePlayback.allowAllControl = Boolean(allowAllControl);
+    const systemMessage = this.makeSystemMessage(
+      allowAllControl ? '房主已開放「全員可上傳樂譜與控制播放」' : '房主已改回「僅房主上傳與控制樂譜」'
+    );
+    this.pushChat(room, systemMessage);
+    return { ok: true, playback: this.clonePlayback(room.scorePlayback), systemMessage };
+  }
+
+  setMemberTracks(
+    codeRaw: string,
+    memberId: string,
+    trackIds: string[]
+  ): { trackAssignments: Record<string, string[]>; playback: RoomScorePlaybackState } | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return null;
+
+    const activeScore = room.scorePlayback.activeScoreId
+      ? room.scoreData.get(room.scorePlayback.activeScoreId) ?? null
+      : null;
+    const validIds = new Set(activeScore?.tracks.map((t) => t.id) ?? []);
+    const filtered = Array.from(new Set(trackIds.filter((id) => validIds.has(id))));
+    room.scoreTrackAssignments.set(memberId, filtered);
+
+    if (room.scorePlayback.mode === 'room_wait') {
+      this.maybeAdvanceRoomWaitStep(room);
+    }
+
+    return {
+      trackAssignments: this.toTrackAssignmentsRecord(room),
+      playback: this.clonePlayback(room.scorePlayback),
+    };
+  }
+
+  applyScoreTransport(
+    codeRaw: string,
+    memberId: string,
+    cmd: ScoreTransportCommand
+  ):
+    | {
+        ok: true;
+        playback: RoomScorePlaybackState;
+        countIn?: CountInState;
+        systemMessage?: ChatMessage;
+      }
+    | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return { ok: false, message: '房間或成員不存在' };
+
+    // Room-wide collaborative wait mode switch is host-only (or allowAllControl for transport)
+    if (cmd.action === 'set_mode' && cmd.mode === 'room_wait' && !member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, message: '僅限房主開啟全房共等模式' };
+    }
+    if (!member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, message: '目前僅限房主控制房間樂譜播放' };
+    }
+
+    const pb = room.scorePlayback;
+    const score = pb.activeScoreId ? room.scoreData.get(pb.activeScoreId) ?? null : null;
+    if (!score) {
+      return { ok: false, message: '目前尚未載入樂譜' };
+    }
+
+    const now = Date.now();
+    let countIn: CountInState | undefined;
+    let systemMessage: ChatMessage | undefined;
+
+    switch (cmd.action) {
+      case 'play': {
+        pb.mode = 'sync';
+        const curPos = pb.isPlaying ? computeSyncedScorePositionMs(pb, score, now) : pb.positionMs;
+        let startPos = curPos >= score.durationMs - 50 ? 0 : curPos;
+        if (pb.loopEnabled) {
+          const bounds = getLoopBoundsMs(score, pb.loopStartMeasure, pb.loopEndMeasure);
+          if (startPos < bounds.startMs || startPos >= bounds.endMs) {
+            startPos = bounds.startMs;
+          }
+        }
+        pb.positionMs = startPos;
+        pb.isPlaying = true;
+        pb.stepReadyMembers = {};
+
+        if (pb.countInBeforePlay) {
+          const bpm = Math.max(40, Math.min(240, Math.round(score.defaultBpm * pb.speed)));
+          const beats = score.measures[0]?.numerator ?? 4;
+          const leadMs = 350;
+          const countInDurationMs = Math.round((60_000 / bpm) * beats);
+          pb.anchorServerTime = now + leadMs + countInDurationMs;
+          countIn = {
+            active: true,
+            bpm,
+            beats,
+            startAtServerTime: now + leadMs,
+            initiatedBy: member.nickname,
+          };
+          systemMessage = this.makeSystemMessage(
+            `${member.nickname} 啟動樂譜跟彈預備拍（${beats} 拍 / ${bpm} BPM）`
+          );
+          this.pushChat(room, systemMessage);
+        } else {
+          pb.anchorServerTime = now + 220;
+        }
+        break;
+      }
+
+      case 'pause': {
+        if (pb.isPlaying) {
+          pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
+          pb.isPlaying = false;
+          pb.anchorServerTime = now;
+        }
+        break;
+      }
+
+      case 'stop': {
+        pb.isPlaying = false;
+        pb.positionMs = 0;
+        pb.anchorServerTime = now;
+        pb.stepIndex = 0;
+        const steps = this.getCollaborativeSteps(room, score);
+        pb.stepTimeMs = steps[0]?.timeMs ?? 0;
+        pb.stepReadyMembers = {};
+        break;
+      }
+
+      case 'seek': {
+        const clamped = Math.max(0, Math.min(score.durationMs, Number(cmd.positionMs) || 0));
+        pb.positionMs = clamped;
+        pb.anchorServerTime = pb.isPlaying ? now + 150 : now;
+        if (pb.mode === 'room_wait') {
+          const steps = this.getCollaborativeSteps(room, score);
+          const nextIdx = steps.findIndex((s) => s.timeMs >= clamped - 10);
+          pb.stepIndex = nextIdx >= 0 ? nextIdx : Math.max(0, steps.length - 1);
+          pb.stepTimeMs = steps[pb.stepIndex]?.timeMs ?? clamped;
+          pb.stepReadyMembers = {};
+        }
+        break;
+      }
+
+      case 'set_speed': {
+        if (pb.isPlaying) {
+          pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
+          pb.anchorServerTime = now + 120;
+        }
+        pb.speed = Math.max(0.25, Math.min(1.5, Math.round(cmd.speed * 100) / 100));
+        break;
+      }
+
+      case 'set_loop': {
+        if (pb.isPlaying) {
+          pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
+          pb.anchorServerTime = now + 100;
+        }
+        pb.loopEnabled = Boolean(cmd.loopEnabled);
+        if (typeof cmd.loopStartMeasure === 'number') {
+          pb.loopStartMeasure = Math.max(1, Math.min(score.totalMeasures, Math.round(cmd.loopStartMeasure)));
+        }
+        if (typeof cmd.loopEndMeasure === 'number') {
+          pb.loopEndMeasure = Math.max(
+            pb.loopStartMeasure,
+            Math.min(score.totalMeasures, Math.round(cmd.loopEndMeasure))
+          );
+        }
+        break;
+      }
+
+      case 'set_count_in': {
+        pb.countInBeforePlay = Boolean(cmd.countInBeforePlay);
+        break;
+      }
+
+      case 'set_mode': {
+        if (pb.isPlaying) {
+          pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
+          pb.isPlaying = false;
+        }
+        pb.mode = cmd.mode === 'room_wait' ? 'room_wait' : 'sync';
+        pb.anchorServerTime = now;
+        pb.stepReadyMembers = {};
+        if (pb.mode === 'room_wait') {
+          const steps = this.getCollaborativeSteps(room, score);
+          const idx = steps.findIndex((s) => s.timeMs >= pb.positionMs - 10);
+          pb.stepIndex = idx >= 0 ? idx : 0;
+          pb.stepTimeMs = steps[pb.stepIndex]?.timeMs ?? 0;
+          pb.positionMs = pb.stepTimeMs;
+          systemMessage = this.makeSystemMessage(`${member.nickname} 啟用了「全房共等（彈一步走一步）」合奏模式`);
+          this.pushChat(room, systemMessage);
+        } else {
+          systemMessage = this.makeSystemMessage(`${member.nickname} 切換回「一般同步跟彈」模式`);
+          this.pushChat(room, systemMessage);
+        }
+        break;
+      }
+
+      case 'set_step': {
+        const steps = this.getCollaborativeSteps(room, score);
+        const clampedIdx = Math.max(0, Math.min(Math.max(0, steps.length - 1), Math.round(cmd.stepIndex)));
+        pb.stepIndex = clampedIdx;
+        pb.stepTimeMs = steps[clampedIdx]?.timeMs ?? 0;
+        pb.positionMs = pb.stepTimeMs;
+        pb.stepReadyMembers = {};
+        break;
+      }
+    }
+
+    return { ok: true, playback: this.clonePlayback(pb), countIn, systemMessage };
+  }
+
+  reportStepReady(
+    codeRaw: string,
+    memberId: string,
+    stepIndex: number,
+    ready: boolean
+  ): RoomScorePlaybackState | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member || member.role !== 'performer') return null;
+
+    const pb = room.scorePlayback;
+    if (pb.mode !== 'room_wait' || pb.stepIndex !== stepIndex) return null;
+
+    pb.stepReadyMembers[memberId] = Boolean(ready);
+    this.maybeAdvanceRoomWaitStep(room);
+    return this.clonePlayback(pb);
+  }
+
+  private activateScoreInternal(room: InternalRoom, scoreId: string): void {
+    const score = room.scoreData.get(scoreId);
+    const allowAllControl = room.scorePlayback.allowAllControl;
+    const countInBeforePlay = room.scorePlayback.countInBeforePlay;
+
+    room.scoreTrackAssignments.clear();
+    room.scorePlayback = {
+      ...createDefaultPlaybackState(),
+      activeScoreId: scoreId,
+      loopStartMeasure: 1,
+      loopEndMeasure: Math.min(4, score?.totalMeasures ?? 1),
+      allowAllControl,
+      countInBeforePlay,
+      anchorServerTime: Date.now(),
+    };
+
+    if (score && score.tracks.length > 0) {
+      const steps = buildScoreSteps(score, [], false);
+      room.scorePlayback.stepTimeMs = steps[0]?.timeMs ?? 0;
+    }
+  }
+
+  private getCollaborativeSteps(room: InternalRoom, score: ParsedScore) {
+    const unionTracks = new Set<string>();
+    for (const [mId, tIds] of room.scoreTrackAssignments.entries()) {
+      const m = room.members.get(mId);
+      if (m && m.role === 'performer') {
+        for (const tid of tIds) unionTracks.add(tid);
+      }
+    }
+    return buildScoreSteps(score, Array.from(unionTracks), false);
+  }
+
+  private maybeAdvanceRoomWaitStep(room: InternalRoom): void {
+    const pb = room.scorePlayback;
+    if (pb.mode !== 'room_wait' || !pb.activeScoreId) return;
+    const score = room.scoreData.get(pb.activeScoreId);
+    if (!score) return;
+
+    const steps = this.getCollaborativeSteps(room, score);
+    if (steps.length === 0) return;
+
+    const currentStep = steps[pb.stepIndex];
+    if (!currentStep) return;
+
+    const stepTrackIds = new Set(currentStep.notes.map((n) => n.trackId));
+    const performers = Array.from(room.members.values()).filter((m) => m.role === 'performer');
+    if (performers.length === 0) return;
+
+    // Required performers = performers whose claimed tracks have notes at this step.
+    // If nobody claimed tracks yet, all performers participate.
+    let requiredPerformers = performers.filter((p) => {
+      const assigned = room.scoreTrackAssignments.get(p.id);
+      return assigned && assigned.some((tid) => stepTrackIds.has(tid));
+    });
+    if (requiredPerformers.length === 0) {
+      requiredPerformers = performers;
+    }
+
+    const allReady = requiredPerformers.every((p) => pb.stepReadyMembers[p.id] === true);
+    if (!allReady) return;
+
+    // Advance step (respecting loop bounds if enabled)
+    let nextIdx = pb.stepIndex + 1;
+    if (pb.loopEnabled && score.measures.length > 0) {
+      const bounds = getLoopBoundsMs(score, pb.loopStartMeasure, pb.loopEndMeasure);
+      if (nextIdx >= steps.length || steps[nextIdx].timeMs >= bounds.endMs) {
+        const loopStartStep = steps.findIndex((s) => s.timeMs >= bounds.startMs);
+        nextIdx = loopStartStep >= 0 ? loopStartStep : 0;
+      }
+    } else if (nextIdx >= steps.length) {
+      nextIdx = 0; // wrap back to start after finishing final step
+    }
+
+    pb.stepIndex = nextIdx;
+    pb.stepTimeMs = steps[nextIdx]?.timeMs ?? 0;
+    pb.positionMs = pb.stepTimeMs;
+    pb.stepReadyMembers = {};
+  }
+
+  private clonePlayback(pb: RoomScorePlaybackState): RoomScorePlaybackState {
+    return {
+      ...pb,
+      stepReadyMembers: { ...pb.stepReadyMembers },
+    };
+  }
+
+  private toTrackAssignmentsRecord(room: InternalRoom): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const [mId, tracks] of room.scoreTrackAssignments.entries()) {
+      out[mId] = [...tracks];
+    }
+    return out;
+  }
+
+  private toScoreState(room: InternalRoom): RoomScoreState {
+    return {
+      queue: room.scoreQueue.map((item) => ({ ...item })),
+      activeScoreId: room.scorePlayback.activeScoreId,
+      playback: this.clonePlayback(room.scorePlayback),
+      trackAssignments: this.toTrackAssignmentsRecord(room),
+    };
+  }
+
   private toSummary(room: InternalRoom): RoomSummary {
     const members = Array.from(room.members.values());
     const performers = members.filter((m) => m.role === 'performer');
@@ -697,6 +1228,7 @@ export class RoomManager {
         ? { ...room.readyCheck, responses: { ...room.readyCheck.responses } }
         : null,
       chatHistory: [...room.chatHistory],
+      score: this.toScoreState(room),
       serverTime: Date.now(),
     };
   }

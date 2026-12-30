@@ -14,7 +14,7 @@
     "Node.js 24": "ghcr.io/parkervcp/yolks:nodejs_24"
   },
   "file_denylist": [],
-  "startup": "if [[ \"${AUTO_UPDATE}\" == \"1\" ]] && [[ -d .git ]]; then git pull origin \"${GIT_BRANCH}\" && npm install && npm run setup:soundfont && npm run build; fi; if [[ ! -f server/public/soundfonts/default.sf2 ]]; then npm run setup:soundfont; fi; node server/dist/index.js",
+  "startup": "if [[ \"${AUTO_UPDATE}\" == \"1\" ]] && [[ -d .git ]]; then git config --global --add safe.directory /home/container 2>/dev/null || true; git fetch --depth 1 origin \"${GIT_BRANCH}\" && git reset --hard \"origin/${GIT_BRANCH}\" && npm install && npm run setup:soundfont && npm run build; fi; if [[ ! -f server/public/soundfonts/default.sf2 ]]; then npm run setup:soundfont; fi; node server/dist/index.js",
   "config": {
     "files": "{}",
     "startup": "{\r\n    \"done\": \"Muse-Sync server listening\"\r\n}",
@@ -23,7 +23,7 @@
   },
   "scripts": {
     "installation": {
-      "script": "#!/bin/ash\nset -e\n\napk add --no-cache git curl ca-certificates\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO_URL=\"${GIT_REPO}\"\nBRANCH=\"${GIT_BRANCH:-main}\"\n\nif [ -z \"${REPO_URL}\" ]; then\n  echo \"[Muse-Sync] 錯誤：請先設定 GIT_REPO 變數\"\n  exit 1\nfi\n\nif [ -d .git ]; then\n  echo \"[Muse-Sync] 偵測到既有倉庫，更新中...\"\n  git fetch origin \"${BRANCH}\"\n  git checkout \"${BRANCH}\"\n  git reset --hard \"origin/${BRANCH}\"\nelse\n  echo \"[Muse-Sync] 正在複製倉庫 ${REPO_URL} (${BRANCH})...\"\n  git clone --branch \"${BRANCH}\" --single-branch \"${REPO_URL}\" .\nfi\n\necho \"[Muse-Sync] 安裝相依套件...\"\nnpm install\n\necho \"[Muse-Sync] 下載預設 GM SoundFont (TimGM6mb.sf2)...\"\nSOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont\n\necho \"[Muse-Sync] 建置前端與後端...\"\nnpm run build\n\necho \"[Muse-Sync] 安裝完成！\"\n",
+      "script": "#!/bin/ash\nset -e\n\napk add --no-cache git curl ca-certificates\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO_URL=\"${GIT_REPO}\"\nBRANCH=\"${GIT_BRANCH:-main}\"\n\nif [ -z \"${REPO_URL}\" ]; then\n  echo \"[Muse-Sync] 錯誤：請先設定 GIT_REPO 變數\"\n  exit 1\nfi\n\ngit config --global --add safe.directory /mnt/server\ngit config --global init.defaultBranch \"${BRANCH}\"\n\nif [ ! -d .git ]; then\n  echo \"[Muse-Sync] 初始化目錄並連線倉庫 ${REPO_URL} (${BRANCH})...\"\n  git init\nfi\n\nif git remote get-url origin >/dev/null 2>&1; then\n  git remote set-url origin \"${REPO_URL}\"\nelse\n  git remote add origin \"${REPO_URL}\"\nfi\n\necho \"[Muse-Sync] 拉取程式碼 (${BRANCH})...\"\ngit fetch --depth 1 origin \"${BRANCH}\"\ngit checkout -f -B \"${BRANCH}\" \"origin/${BRANCH}\"\n\necho \"[Muse-Sync] 安裝相依套件...\"\nnpm install\n\necho \"[Muse-Sync] 下載預設 GM SoundFont (TimGM6mb.sf2)...\"\nSOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont\n\necho \"[Muse-Sync] 建置前端與後端...\"\nnpm run build\n\necho \"[Muse-Sync] 安裝完成！\"\n",
       "container": "node:22-alpine",
       "entrypoint": "ash"
     }

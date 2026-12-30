@@ -53,6 +53,11 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
         memberId: ctx.id,
         newHostId: result.newHost?.id,
       });
+      const scoreState = roomManager.getScoreState(code);
+      if (scoreState) {
+        broadcastToRoom(code, { type: 'score:tracks_updated', trackAssignments: scoreState.trackAssignments });
+        broadcastToRoom(code, { type: 'score:playback_updated', playback: scoreState.playback });
+      }
       if (result.systemMessage) {
         broadcastToRoom(code, { type: 'chat:message', message: result.systemMessage });
       }
@@ -156,6 +161,17 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
           broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
           if (msg.role === 'listener') {
             broadcastToRoom(ctx.roomCode, { type: 'midi:all_notes_off', senderId: ctx.id }, ctx.id);
+            const scoreState = roomManager.getScoreState(ctx.roomCode);
+            if (scoreState) {
+              broadcastToRoom(ctx.roomCode, {
+                type: 'score:tracks_updated',
+                trackAssignments: scoreState.trackAssignments,
+              });
+              broadcastToRoom(ctx.roomCode, {
+                type: 'score:playback_updated',
+                playback: scoreState.playback,
+              });
+            }
           }
           break;
         }
@@ -182,6 +198,17 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
             send(targetCtx.ws, { type: 'room:kicked', reason: '你已被房主移出房間。' });
           }
           broadcastToRoom(ctx.roomCode, { type: 'member:left', memberId: msg.targetId });
+          const scoreStateAfterKick = roomManager.getScoreState(ctx.roomCode);
+          if (scoreStateAfterKick) {
+            broadcastToRoom(ctx.roomCode, {
+              type: 'score:tracks_updated',
+              trackAssignments: scoreStateAfterKick.trackAssignments,
+            });
+            broadcastToRoom(ctx.roomCode, {
+              type: 'score:playback_updated',
+              playback: scoreStateAfterKick.playback,
+            });
+          }
           broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
           break;
         }
@@ -306,6 +333,79 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
           });
           if (!state) return;
           broadcastToRoom(ctx.roomCode, { type: 'metronome:state', metronome: state });
+          break;
+        }
+
+        case 'score:select': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.selectScore(ctx.roomCode, ctx.id, msg.scoreId);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'SCORE_ERROR', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'score:state', score: res.scoreState });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'score:remove': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.removeScore(ctx.roomCode, ctx.id, msg.scoreId);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'SCORE_ERROR', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'score:state', score: res.scoreState });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'score:set_permissions': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.setScorePermissions(ctx.roomCode, ctx.id, msg.allowAllControl);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'FORBIDDEN', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'score:playback_updated', playback: res.playback });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'score:select_tracks': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.setMemberTracks(ctx.roomCode, ctx.id, msg.trackIds ?? []);
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, {
+            type: 'score:tracks_updated',
+            trackAssignments: res.trackAssignments,
+          });
+          broadcastToRoom(ctx.roomCode, { type: 'score:playback_updated', playback: res.playback });
+          break;
+        }
+
+        case 'score:transport': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.applyScoreTransport(ctx.roomCode, ctx.id, msg.command);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'SCORE_ERROR', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'score:playback_updated', playback: res.playback });
+          if (res.countIn) {
+            broadcastToRoom(ctx.roomCode, { type: 'ensemble:count_in', countIn: res.countIn });
+          }
+          if (res.systemMessage) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          }
+          break;
+        }
+
+        case 'score:step_ready': {
+          if (!ctx.roomCode) return;
+          const playback = roomManager.reportStepReady(ctx.roomCode, ctx.id, msg.stepIndex, msg.ready);
+          if (!playback) return;
+          broadcastToRoom(ctx.roomCode, { type: 'score:playback_updated', playback });
           break;
         }
       }

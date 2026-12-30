@@ -1,5 +1,5 @@
 # Stage 1: Build shared, client, server & fetch default SoundFont
-FROM node:22-alpine AS builder
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 COPY package.json tsconfig.base.json ./
@@ -18,15 +18,57 @@ ARG SOUNDFONT_URL=""
 ENV SOUNDFONT_URL=${SOUNDFONT_URL}
 RUN npm run setup:soundfont && npm run build
 
-# Stage 2: Minimal production runtime
-FROM node:22-alpine AS runtime
+# Stage 2: Single-container production runtime with built-in Audiveris PDF OMR
+FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
+
+ARG INSTALL_AUDIVERIS="true"
+ARG AUDIVERIS_DEB_URL=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      jq \
+      tesseract-ocr \
+      tesseract-ocr-eng \
+      libfreetype6 \
+      fontconfig \
+      libxi6 \
+      libxrender1 \
+      libxtst6 \
+    && if [ "$INSTALL_AUDIVERIS" = "true" ]; then \
+         ARCH="$(dpkg --print-architecture)"; \
+         if [ "$ARCH" = "amd64" ]; then \
+           DEB_URL="$AUDIVERIS_DEB_URL"; \
+           if [ -z "$DEB_URL" ]; then \
+             DEB_URL="$(curl -fsSL https://api.github.com/repos/Audiveris/audiveris/releases/latest \
+               | jq -r '.assets[] | select(.name | test("ubuntu(24|22)\\.04.*\\.deb$"; "i")) | .browser_download_url' \
+               | head -n 1)"; \
+           fi; \
+           if [ -n "$DEB_URL" ]; then \
+             echo "[Muse-Sync] Installing Audiveris from $DEB_URL"; \
+             curl -fsSL "$DEB_URL" -o /tmp/audiveris.deb \
+             && apt-get install -y --no-install-recommends /tmp/audiveris.deb \
+             && rm -f /tmp/audiveris.deb; \
+           else \
+             echo "[Muse-Sync] Warning: Audiveris .deb release asset not found; PDF OMR disabled."; \
+           fi; \
+         else \
+           echo "[Muse-Sync] Info: Prebuilt Audiveris .deb is amd64-only (detected $ARCH); PDF OMR disabled."; \
+         fi; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
 ENV SERVER_PORT=3000
 ENV HOST=0.0.0.0
 ENV MAX_ROOMS=100
 ENV DEFAULT_MAX_PLAYERS=8
+ENV AUDIVERIS_CMD=/opt/audiveris/bin/Audiveris
+ENV OMR_ENABLED=true
+ENV OMR_TIMEOUT_MS=180000
+ENV OMR_MAX_PAGES=20
+ENV OMR_CONCURRENCY=1
 
 COPY package.json ./
 COPY shared/package.json ./shared/

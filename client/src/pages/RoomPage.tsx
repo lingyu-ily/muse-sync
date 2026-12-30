@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'reac
 import {
   DEFAULT_VELOCITY_CONFIG,
   applyRangeLimit,
+  createDefaultPlaybackState,
   resolveVelocity,
   type ChatMessage,
   type CountInState,
@@ -9,7 +10,10 @@ import {
   type MemberRole,
   type MemberState,
   type MetronomeState,
+  type OmrHealthStatus,
+  type ParsedScore,
   type ReadyCheckState,
+  type RoomScoreState,
   type RoomSettings,
   type VelocityConfig,
 } from '@muse-sync/shared';
@@ -19,10 +23,12 @@ import {
   Circle,
   Copy,
   FileAudio,
+  FileMusic,
   LogOut,
   MessageSquare,
   Play,
   RotateCcw,
+  Sparkles,
   Square,
   Timer,
   Upload,
@@ -38,9 +44,11 @@ import { InstrumentPicker } from '../components/InstrumentPicker.js';
 import { MemberMixer } from '../components/MemberMixer.js';
 import { StageVisualizer, type ActiveNoteVisual } from '../components/StageVisualizer.js';
 import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
+import { ScoreWorkspace } from '../components/score/ScoreWorkspace.js';
 import { mapKeyToMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
 import { WebMidiManager, type MidiDeviceInfo } from '../input/midiManager.js';
 import { MuseWsClient, type WsConnectionStatus } from '../net/wsClient.js';
+import type { FollowVisualSnapshot, KeyGuideInfo } from '../score/followEngine.js';
 
 interface RoomPageProps {
   roomCode: string;
@@ -135,7 +143,26 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   // UI helpers
   const [copiedLink, setCopiedLink] = useState(false);
   const [rightTab, setRightTab] = useState<'chat' | 'mixer'>('chat');
+  const [centerTab, setCenterTab] = useState<'stage' | 'score'>('stage');
+  const [focusMode, setFocusMode] = useState(false);
+  const [full88, setFull88] = useState(false);
+  const [keyboardScrollLeft, setKeyboardScrollLeft] = useState(0);
   const sfInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Room score & follow-along state
+  const [scoreState, setScoreState] = useState<RoomScoreState>(() => ({
+    queue: [],
+    activeScoreId: null,
+    playback: createDefaultPlaybackState(),
+    trackAssignments: {},
+  }));
+  const [activeScore, setActiveScore] = useState<ParsedScore | null>(null);
+  const [loadingScore, setLoadingScore] = useState(false);
+  const [omrStatus, setOmrStatus] = useState<OmrHealthStatus | null>(null);
+  const [guideNotes, setGuideNotes] = useState<Map<number, KeyGuideInfo>>(() => new Map());
+  const [feedbackNotes, setFeedbackNotes] = useState<Map<number, 'hit' | 'wrong'>>(() => new Map());
+  const scoreCacheRef = useRef<Map<string, ParsedScore>>(new Map());
+  const scoreNoteInputRef = useRef<((midiNote: number) => void) | null>(null);
 
   // Mutable refs for real-time audio/MIDI callbacks (zero stale closures)
   const selfIdRef = useRef(selfId);
@@ -235,6 +262,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
       set.add(note);
       rebuildActiveNotesVisual();
       pushRecentNoteVisual(id, note, velocity);
+      scoreNoteInputRef.current?.(note);
     },
     [audioUnlocked, pushRecentNoteVisual, rebuildActiveNotesVisual, unlockAudio]
   );
@@ -285,6 +313,64 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     };
   }, []);
 
+  // Check server OMR health status once
+  useEffect(() => {
+    void fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { omr?: OmrHealthStatus } | null) => {
+        if (data?.omr) setOmrStatus(data.omr);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Fetch full ParsedScore JSON over HTTP whenever activeScoreId changes
+  useEffect(() => {
+    const scoreId = scoreState.activeScoreId;
+    if (!scoreId) {
+      setActiveScore(null);
+      setGuideNotes(new Map());
+      setFeedbackNotes(new Map());
+      return;
+    }
+
+    const cached = scoreCacheRef.current.get(scoreId);
+    if (cached) {
+      setActiveScore(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingScore(true);
+    void fetch(`/api/rooms/${encodeURIComponent(roomCode)}/scores/${encodeURIComponent(scoreId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { score?: ParsedScore } | null) => {
+        if (cancelled) return;
+        if (data?.score) {
+          scoreCacheRef.current.set(scoreId, data.score);
+          setActiveScore(data.score);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingScore(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomCode, scoreState.activeScoreId]);
+
+  const handleFollowVisualChange = useCallback((snapshot: FollowVisualSnapshot) => {
+    setGuideNotes(snapshot.guideNotes);
+    setFeedbackNotes(snapshot.feedbackNotes);
+  }, []);
+
+  const registerScoreNoteInput = useCallback((handler: ((midiNote: number) => void) | null) => {
+    scoreNoteInputRef.current = handler;
+  }, []);
+
+  const getServerNow = useCallback(() => wsRef.current?.getServerNow() ?? Date.now(), []);
+
   // Recording elapsed timer
   useEffect(() => {
     if (!recording) return;
@@ -326,6 +412,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           setMessages(msg.state.chatHistory);
           setMetronome(msg.state.metronome);
           setReadyCheck(msg.state.readyCheck);
+          if (msg.state.score) {
+            setScoreState(msg.state.score);
+          }
           break;
         }
         case 'room:settings_updated': {
@@ -421,6 +510,34 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         }
         case 'metronome:state': {
           setMetronome(msg.metronome);
+          break;
+        }
+        case 'score:state': {
+          setScoreState(msg.score);
+          if (msg.score.activeScoreId) {
+            setCenterTab('score');
+          }
+          break;
+        }
+        case 'score:item_updated': {
+          setScoreState((prev) => ({
+            ...prev,
+            queue: prev.queue.map((q) => (q.id === msg.item.id ? msg.item : q)),
+          }));
+          break;
+        }
+        case 'score:playback_updated': {
+          setScoreState((prev) => ({
+            ...prev,
+            playback: msg.playback,
+          }));
+          break;
+        }
+        case 'score:tracks_updated': {
+          setScoreState((prev) => ({
+            ...prev,
+            trackAssignments: msg.trackAssignments,
+          }));
           break;
         }
       }
@@ -743,7 +860,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-eorzea-bg text-eorzea-ivory">
+    <div className="flex min-h-screen flex-col bg-eorzea-bg text-eorzea-ivory lg:h-screen lg:overflow-hidden">
       {/* Top Compact Room Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-surface/95 px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
@@ -970,9 +1087,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
       </div>
 
       {/* Main 3-Column Workspace */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
         {/* Left Sidebar: Instruments & Input/Velocity Controls */}
-        <aside className="flex w-full shrink-0 flex-col overflow-y-auto border-b border-eorzea-border bg-eorzea-surface/75 lg:w-72 lg:border-r lg:border-b-0 xl:w-80">
+        <aside
+          className={`flex w-full shrink-0 flex-col border-b border-eorzea-border bg-eorzea-surface/75 lg:w-72 lg:overflow-y-auto lg:border-r lg:border-b-0 xl:w-80 ${
+            focusMode && centerTab === 'score' ? 'hidden' : ''
+          }`}
+        >
           <InstrumentPicker
             selected={instrument}
             disabled={isListener}
@@ -1002,24 +1123,121 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           />
         </aside>
 
-        {/* Center Stage Visualizer */}
-        <main className="flex min-h-[220px] min-w-0 flex-1 flex-col overflow-hidden">
-          <StageVisualizer
-            members={members}
-            selfId={selfId}
-            activityLevels={activityLevels}
-            recentNotes={recentNotes}
-            readyCheck={readyCheck}
-            countIn={countIn}
-            countInDisplay={countInDisplay}
-            metronomeBeat={metronomeBeat}
-            metronomeEnabled={metronome.enabled}
-            onRespondReady={(ready) => wsRef.current?.send({ type: 'ensemble:ready_response', ready })}
-          />
+        {/* Center Stage / Score Follow-Along Workspace */}
+        <main
+          className={`order-first relative flex min-w-0 flex-1 flex-col overflow-hidden lg:order-none ${
+            centerTab === 'score' ? 'min-h-[540px] lg:min-h-0' : 'min-h-[280px] lg:min-h-0'
+          }`}
+        >
+          {/* Center Workspace Mode Switcher */}
+          <div className="flex items-center justify-between border-b border-eorzea-border bg-eorzea-surface/95 px-3 text-xs">
+            <div className="flex items-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setCenterTab('stage');
+                  setFocusMode(false);
+                }}
+                className={`flex items-center gap-1.5 border-b-2 px-3 py-2 font-semibold transition-colors duration-150 ${
+                  centerTab === 'stage'
+                    ? 'border-eorzea-gold text-eorzea-goldBright'
+                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                演奏舞台
+              </button>
+              <button
+                type="button"
+                onClick={() => setCenterTab('score')}
+                className={`flex items-center gap-1.5 border-b-2 px-3 py-2 font-semibold transition-colors duration-150 ${
+                  centerTab === 'score'
+                    ? 'border-eorzea-gold text-eorzea-goldBright'
+                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                }`}
+              >
+                <FileMusic className="h-3.5 w-3.5" />
+                樂譜跟彈
+                {scoreState.queue.length > 0 && (
+                  <span className="text-[11px] tabular-nums opacity-75">
+                    ({scoreState.queue.length})
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {centerTab === 'score' && countInDisplay && (
+              <span className="font-display text-sm font-bold text-eorzea-goldBright">
+                預備拍：{countInDisplay}
+              </span>
+            )}
+          </div>
+
+          {centerTab === 'stage' ? (
+            <StageVisualizer
+              members={members}
+              selfId={selfId}
+              activityLevels={activityLevels}
+              recentNotes={recentNotes}
+              readyCheck={readyCheck}
+              countIn={countIn}
+              countInDisplay={countInDisplay}
+              metronomeBeat={metronomeBeat}
+              metronomeEnabled={metronome.enabled}
+              onRespondReady={(ready) => wsRef.current?.send({ type: 'ensemble:ready_response', ready })}
+            />
+          ) : (
+            <ScoreWorkspace
+              roomCode={roomCode}
+              selfId={selfId}
+              members={members}
+              scoreState={scoreState}
+              activeScore={activeScore}
+              loadingScore={loadingScore}
+              omrStatus={omrStatus}
+              full88={full88}
+              focusMode={focusMode}
+              ffxivRangeMode={ffxivRangeMode}
+              keyboardLayout={keyboardLayout}
+              baseOctave={baseOctave}
+              transpose={transpose}
+              activeNotes={activeNotes}
+              getServerNow={getServerNow}
+              scrollLeftSync={focusMode ? keyboardScrollLeft : undefined}
+              onScrollHorizontal={focusMode ? setKeyboardScrollLeft : undefined}
+              onToggleFocusMode={() => setFocusMode((f) => !f)}
+              onSelectScore={(scoreId) => wsRef.current?.send({ type: 'score:select', scoreId })}
+              onRemoveScore={(scoreId) => wsRef.current?.send({ type: 'score:remove', scoreId })}
+              onToggleAllowAllControl={(allowAllControl) =>
+                wsRef.current?.send({ type: 'score:set_permissions', allowAllControl })
+              }
+              onSelectTracks={(trackIds) => wsRef.current?.send({ type: 'score:select_tracks', trackIds })}
+              onTransport={(command) => wsRef.current?.send({ type: 'score:transport', command })}
+              onReportStepReady={(stepIndex, ready) =>
+                wsRef.current?.send({ type: 'score:step_ready', stepIndex, ready })
+              }
+              onUnlockAudio={unlockAudio}
+              onFollowVisualChange={handleFollowVisualChange}
+              registerNoteInputHandler={registerScoreNoteInput}
+            />
+          )}
+
+          {/* Count-in overlay also visible over ScoreWorkspace */}
+          {centerTab === 'score' && countInDisplay && (
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-eorzea-bg/45 backdrop-blur-[2px]">
+              <span className="font-display text-7xl font-bold tracking-wider text-eorzea-goldBright drop-shadow-[0_0_24px_rgba(231,203,130,0.65)]">
+                {countInDisplay}
+              </span>
+            </div>
+          )}
         </main>
 
         {/* Right Sidebar: Chat Room & Per-Member Mixer */}
-        <aside className="flex h-72 w-full shrink-0 flex-col border-t border-eorzea-border bg-eorzea-surface/80 lg:h-auto lg:w-80 lg:border-t-0 lg:border-l xl:w-88">
+        <aside
+          className={`flex h-72 w-full shrink-0 flex-col border-t border-eorzea-border bg-eorzea-surface/80 lg:h-auto lg:w-80 lg:border-t-0 lg:border-l xl:w-88 ${
+            focusMode && centerTab === 'score' ? 'hidden' : ''
+          }`}
+        >
           <div className="grid grid-cols-2 border-b border-eorzea-border text-xs font-semibold">
             <button
               type="button"
@@ -1077,6 +1295,12 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
       {/* Bottom Collapsible Virtual Keyboard */}
       <VirtualKeyboard
         activeNotes={activeNotes}
+        guideNotes={centerTab === 'score' ? guideNotes : undefined}
+        feedbackNotes={centerTab === 'score' ? feedbackNotes : undefined}
+        full88={full88}
+        onChangeFull88={setFull88}
+        scrollLeftSync={focusMode && centerTab === 'score' ? keyboardScrollLeft : undefined}
+        onScrollHorizontal={focusMode && centerTab === 'score' ? setKeyboardScrollLeft : undefined}
         ffxivRangeMode={ffxivRangeMode}
         velocityConfig={velocityConfig}
         keyboardLayout={keyboardLayout}

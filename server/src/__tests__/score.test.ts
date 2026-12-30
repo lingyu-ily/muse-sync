@@ -1,0 +1,260 @@
+import { createRequire } from 'node:module';
+import type { Midi as MidiClass } from '@tonejs/midi';
+import { zipSync, strToU8 } from 'fflate';
+import { describe, expect, it } from 'vitest';
+import {
+  buildScoreSteps,
+  computeSyncedScorePositionMs,
+  createDefaultPlaybackState,
+  fifthsToKeyLabel,
+  gmProgramToFfxivInstrument,
+  midiToJianpu,
+} from '@muse-sync/shared';
+import { RoomManager } from '../roomManager.js';
+import { parseMidiBuffer } from '../score/midiParser.js';
+import { parseMusicXmlBuffer } from '../score/musicXmlParser.js';
+
+const require = createRequire(import.meta.url);
+const { Midi } = require('@tonejs/midi') as { Midi: typeof MidiClass };
+
+function makeSampleMidiBuffer(): Buffer {
+  const midi = new Midi();
+  midi.header.name = 'Eorzea Prelude';
+  midi.header.setTempo(120);
+  midi.header.timeSignatures.push({ ticks: 0, timeSignature: [4, 4] });
+  midi.header.keySignatures.push({ ticks: 0, key: 'G', scale: 'major' });
+
+  // Track 0: Piano with wide range across C4 -> triggers Grand Staff
+  const piano = midi.addTrack();
+  piano.name = 'Grand Piano';
+  piano.instrument.number = 0;
+  piano.addNote({ midi: 60, time: 0, duration: 0.5, velocity: 0.8 });
+  piano.addNote({ midi: 64, time: 0, duration: 0.5, velocity: 0.8 });
+  piano.addNote({ midi: 43, time: 0, duration: 1.0, velocity: 0.7 }); // G2 (< C3 -> folded in FFXIV mode)
+  piano.addNote({ midi: 72, time: 0.5, duration: 0.5, velocity: 0.8 });
+
+  // Track 1: Flute melody
+  const flute = midi.addTrack();
+  flute.name = 'Lead Flute';
+  flute.instrument.number = 73;
+  flute.addNote({ midi: 79, time: 0, duration: 0.5, velocity: 0.85 });
+  flute.addNote({ midi: 81, time: 0.5, duration: 0.5, velocity: 0.85 });
+
+  const bytes = Buffer.from(midi.toArray());
+  // Workaround for @tonejs/midi's known encoder bug (writes keyIndex+7 instead of keyIndex-7 in FF 59 02)
+  const ksIdx = bytes.indexOf(Buffer.from([0xff, 0x59, 0x02]));
+  if (ksIdx >= 0) {
+    bytes[ksIdx + 3] = 1; // Standard SMF: +1 sharp (G major)
+    bytes[ksIdx + 4] = 0; // major
+  }
+  return bytes;
+}
+
+const SAMPLE_MUSICXML = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <work><work-title>Crystal Theme</work-title></work>
+  <part-list>
+    <score-part id="P1">
+      <part-name>Harp</part-name>
+      <midi-instrument id="P1-I1">
+        <midi-channel>1</midi-channel>
+        <midi-program>47</midi-program>
+      </midi-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>1</fifths><mode>major</mode></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+      </attributes>
+      <direction><sound tempo="100"/></direction>
+      <note>
+        <pitch><step>G</step><octave>4</octave></pitch>
+        <duration>2</duration><voice>1</voice><staff>1</staff>
+      </note>
+      <note>
+        <chord/>
+        <pitch><step>B</step><octave>4</octave></pitch>
+        <duration>2</duration><voice>1</voice><staff>1</staff>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><staff>1</staff>
+      </note>
+      <backup><duration>4</duration></backup>
+      <note>
+        <pitch><step>G</step><octave>3</octave></pitch>
+        <duration>4</duration><voice>2</voice><staff>2</staff>
+      </note>
+    </measure>
+  </part>
+</score-partwise>`;
+
+describe('Score Parsers (MIDI & MusicXML/MXL)', () => {
+  it('parses multi-track MIDI with measures, key signature, grand staff detection, and FFXIV instrument mapping', () => {
+    const buf = makeSampleMidiBuffer();
+    const score = parseMidiBuffer(buf, 'Fallback', 'score-1');
+
+    expect(score.title).toBe('Eorzea Prelude');
+    expect(score.defaultBpm).toBe(120);
+    expect(score.tracks).toHaveLength(2);
+    expect(score.tracks[0].hasGrandStaff).toBe(true);
+    expect(score.tracks[0].suggestedInstrument).toBe('piano');
+    expect(score.tracks[1].suggestedInstrument).toBe('flute');
+    expect(score.measures.length).toBeGreaterThanOrEqual(1);
+    expect(score.measures[0].fifths).toBe(1); // G major
+  });
+
+  it('parses uncompressed MusicXML and compressed MXL with chords, backup, and grand staff', () => {
+    const rawScore = parseMusicXmlBuffer(Buffer.from(SAMPLE_MUSICXML, 'utf8'), false, 'Fallback', 'xml-1');
+    expect(rawScore.title).toBe('Crystal Theme');
+    expect(rawScore.defaultBpm).toBe(100);
+    expect(rawScore.tracks).toHaveLength(1);
+    expect(rawScore.tracks[0].suggestedInstrument).toBe('harp'); // GM 47 (1-indexed) -> 46 (0-indexed) Harp
+    expect(rawScore.tracks[0].hasGrandStaff).toBe(true);
+    expect(rawScore.tracks[0].notes).toHaveLength(4);
+
+    // Verify chord notes share startMs = 0 on staff 1 and bass note shares startMs = 0 on staff 2
+    const atZero = rawScore.tracks[0].notes.filter((n) => n.startMs === 0);
+    expect(atZero).toHaveLength(3);
+    expect(atZero.some((n) => n.staff === 2 && n.midi === 55)).toBe(true);
+
+    // Test compressed .mxl round-trip
+    const mxlBytes = zipSync({
+      'META-INF/container.xml': strToU8(
+        '<container><rootfiles><rootfile full-path="score.musicxml"/></rootfiles></container>'
+      ),
+      'score.musicxml': strToU8(SAMPLE_MUSICXML),
+    });
+    const mxlScore = parseMusicXmlBuffer(Buffer.from(mxlBytes), true, 'Fallback', 'mxl-1');
+    expect(mxlScore.title).toBe('Crystal Theme');
+    expect(mxlScore.tracks[0].notes).toHaveLength(4);
+  });
+});
+
+describe('Score Helpers (Steps, FFXIV Folding, Jianpu, Sync Timeline)', () => {
+  it('groups simultaneous chord notes and folds out-of-range notes into FFXIV C3-C6', () => {
+    const score = parseMidiBuffer(makeSampleMidiBuffer(), 'Fallback', 's-fold');
+    const stepsFull = buildScoreSteps(score, [score.tracks[0].id], false);
+    expect(stepsFull).toHaveLength(2);
+    expect(stepsFull[0].notes.map((n) => n.targetMidi)).toEqual([43, 60, 64]);
+
+    const stepsFfxiv = buildScoreSteps(score, [score.tracks[0].id], true);
+    expect(stepsFfxiv).toHaveLength(2);
+    // MIDI 43 (G2) folds up +12 -> 55 (G3)
+    const foldedNote = stepsFfxiv[0].notes.find((n) => n.rawMidi === 43);
+    expect(foldedNote?.targetMidi).toBe(55);
+    expect(foldedNote?.folded).toBe(true);
+  });
+
+  it('converts MIDI pitches accurately to Fixed-Do and Movable-Do Jianpu', () => {
+    expect(fifthsToKeyLabel(0)).toBe('C');
+    expect(fifthsToKeyLabel(1)).toBe('G');
+    expect(fifthsToKeyLabel(-2)).toBe('bB');
+
+    // Fixed-Do: C4 = 1, C5 = 1 (+1 octave), C#4 = #1, B3 = 7 (-1 octave)
+    expect(midiToJianpu(60, 1, 'fixed')).toEqual({ degree: 1, accidental: '', octaveOffset: 0 });
+    expect(midiToJianpu(72, 1, 'fixed')).toEqual({ degree: 1, accidental: '', octaveOffset: 1 });
+    expect(midiToJianpu(61, 0, 'fixed')).toEqual({ degree: 1, accidental: '#', octaveOffset: 0 });
+    expect(midiToJianpu(59, 0, 'fixed')).toEqual({ degree: 7, accidental: '', octaveOffset: -1 });
+
+    // Movable-Do in G major (fifths=+1): G4 (67) = 1, F#4 (66) = 7 (-1 octave), A4 (69) = 2
+    expect(midiToJianpu(67, 1, 'movable')).toEqual({ degree: 1, accidental: '', octaveOffset: 0 });
+    expect(midiToJianpu(69, 1, 'movable')).toEqual({ degree: 2, accidental: '', octaveOffset: 0 });
+    expect(midiToJianpu(66, 1, 'movable')).toEqual({ degree: 7, accidental: '', octaveOffset: -1 });
+
+    // Movable-Do in F major (fifths=-1): F4 (65) = 1, Bb4 (70) = 4
+    expect(midiToJianpu(65, -1, 'movable')).toEqual({ degree: 1, accidental: '', octaveOffset: 0 });
+    expect(midiToJianpu(70, -1, 'movable')).toEqual({ degree: 4, accidental: '', octaveOffset: 0 });
+  });
+
+  it('computes synchronized playback position with speed scaling and A-B measure loop', () => {
+    const score = parseMidiBuffer(makeSampleMidiBuffer(), 'Fallback', 's-sync');
+    const pb = {
+      ...createDefaultPlaybackState(),
+      isPlaying: true,
+      speed: 0.5,
+      positionMs: 0,
+      anchorServerTime: 10_000,
+      loopEnabled: false,
+    };
+    // 1000ms real time at 0.5x = 500ms score time
+    expect(computeSyncedScorePositionMs(pb, score, 11_000)).toBe(500);
+    // Before anchor (during count-in) stays at start position
+    expect(computeSyncedScorePositionMs(pb, score, 9_500)).toBe(0);
+    // GM mapping sanity
+    expect(gmProgramToFfxivInstrument(46, false)).toBe('harp');
+    expect(gmProgramToFfxivInstrument(0, true)).toBe('snare_drum');
+  });
+});
+
+describe('RoomManager Score Queue, Permissions & Collaborative Wait Mode', () => {
+  it('enforces upload/control permissions and advances room_wait only when all required performers are ready', () => {
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '合奏團練房' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+
+    rm.joinRoom('host1', { code, nickname: '團長', role: 'performer' });
+    rm.joinRoom('p2', { code, nickname: '長笛手', role: 'performer' });
+
+    const parsed = parseMidiBuffer(makeSampleMidiBuffer(), 'Eorzea Prelude', 'score-a');
+    const item = {
+      id: 'score-a',
+      title: parsed.title,
+      sourceFormat: 'midi' as const,
+      status: 'ready' as const,
+      uploadedById: 'host1',
+      uploadedByName: '團長',
+      uploadedAt: Date.now(),
+      durationMs: parsed.durationMs,
+      totalMeasures: parsed.totalMeasures,
+      trackCount: parsed.tracks.length,
+    };
+
+    // Non-host blocked by default
+    const denied = rm.addScoreItem(code, 'p2', item, parsed);
+    expect(denied.ok).toBe(false);
+
+    // Host uploads -> auto-activated
+    const added = rm.addScoreItem(code, 'host1', item, parsed);
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+    expect(added.scoreState.activeScoreId).toBe('score-a');
+
+    // Host enables allowAllControl -> p2 can now control transport
+    const perm = rm.setScorePermissions(code, 'host1', true);
+    expect(perm.ok).toBe(true);
+    expect(rm.canControlScore(code, 'p2')).toBe(true);
+
+    // Claim distinct tracks: host1 -> track-0 (Piano), p2 -> track-1 (Flute)
+    rm.setMemberTracks(code, 'host1', [parsed.tracks[0].id]);
+    rm.setMemberTracks(code, 'p2', [parsed.tracks[1].id]);
+
+    // Switch to collaborative room_wait mode
+    const modeRes = rm.applyScoreTransport(code, 'host1', { action: 'set_mode', mode: 'room_wait' });
+    expect(modeRes.ok).toBe(true);
+    if (!modeRes.ok) return;
+    expect(modeRes.playback.mode).toBe('room_wait');
+    expect(modeRes.playback.stepIndex).toBe(0);
+
+    // host1 finishes step 0 -> still waiting on p2
+    const afterHost = rm.reportStepReady(code, 'host1', 0, true);
+    expect(afterHost?.stepIndex).toBe(0);
+    expect(afterHost?.stepReadyMembers['host1']).toBe(true);
+
+    // p2 finishes step 0 -> advances together to step 1!
+    const afterP2 = rm.reportStepReady(code, 'p2', 0, true);
+    expect(afterP2?.stepIndex).toBe(1);
+    expect(afterP2?.stepReadyMembers).toEqual({});
+
+    // On step 1, host1 finishes and p2 leaves mid-song -> room does not deadlock, advances automatically!
+    rm.reportStepReady(code, 'host1', 1, true);
+    rm.leaveRoom(code, 'p2');
+    const stateAfterLeave = rm.getScoreState(code);
+    expect(stateAfterLeave?.playback.stepIndex).toBe(0); // wrapped after final step 1
+  });
+});

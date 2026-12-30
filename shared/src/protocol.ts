@@ -1,4 +1,10 @@
 import type { FfxivInstrumentId } from './instruments.js';
+import type {
+  RoomScoreItem,
+  RoomScorePlaybackState,
+  RoomScoreState,
+  ScoreTransportCommand,
+} from './score.js';
 
 export type MemberRole = 'performer' | 'listener';
 
@@ -74,6 +80,7 @@ export interface RoomFullState {
   metronome: MetronomeState;
   readyCheck: ReadyCheckState | null;
   chatHistory: ChatMessage[];
+  score: RoomScoreState;
   serverTime: number;
 }
 
@@ -111,6 +118,12 @@ export type ClientMessage =
   | { type: 'ensemble:ready_response'; ready: boolean }
   | { type: 'ensemble:count_in_start'; bpm: number; beats: number }
   | { type: 'metronome:update'; enabled?: boolean; bpm?: number; beatsPerBar?: number }
+  | { type: 'score:select'; scoreId: string }
+  | { type: 'score:remove'; scoreId: string }
+  | { type: 'score:set_permissions'; allowAllControl: boolean }
+  | { type: 'score:select_tracks'; trackIds: string[] }
+  | { type: 'score:transport'; command: ScoreTransportCommand }
+  | { type: 'score:step_ready'; stepIndex: number; ready: boolean }
   | { type: 'sync:ping'; clientTime: number };
 
 // ---------- Server -> Client Messages ----------
@@ -139,6 +152,10 @@ export type ServerMessage =
   | { type: 'ensemble:ready_check'; readyCheck: ReadyCheckState | null }
   | { type: 'ensemble:count_in'; countIn: CountInState }
   | { type: 'metronome:state'; metronome: MetronomeState }
+  | { type: 'score:state'; score: RoomScoreState }
+  | { type: 'score:item_updated'; item: RoomScoreItem }
+  | { type: 'score:playback_updated'; playback: RoomScorePlaybackState }
+  | { type: 'score:tracks_updated'; trackAssignments: Record<string, string[]> }
   | { type: 'sync:pong'; clientTime: number; serverTime: number };
 
 export const ENSEMBLE_CALLOUTS = [

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FFXIV_MAX_NOTE,
   FFXIV_MIN_NOTE,
@@ -8,10 +8,20 @@ import {
 } from '@muse-sync/shared';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { getKeyHintForMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
+import type { KeyGuideInfo } from '../score/followEngine.js';
+import { computeKeyLayout } from '../score/keyboardGeometry.js';
 
 interface VirtualKeyboardProps {
   /** Map of midiNote -> array of player colors currently holding that note */
   activeNotes: Map<number, string[]>;
+  /** Optional score follow-along target keys */
+  guideNotes?: Map<number, KeyGuideInfo>;
+  /** Optional brief hit/wrong feedback flashes */
+  feedbackNotes?: Map<number, 'hit' | 'wrong'>;
+  full88?: boolean;
+  onChangeFull88?: (full88: boolean) => void;
+  scrollLeftSync?: number;
+  onScrollHorizontal?: (scrollLeft: number) => void;
   ffxivRangeMode: boolean;
   velocityConfig: VelocityConfig;
   keyboardLayout: KeyboardLayoutMode;
@@ -22,11 +32,15 @@ interface VirtualKeyboardProps {
   onNoteOff: (note: number) => void;
 }
 
-const BLACK_NOTE_CLASSES = new Set([1, 3, 6, 8, 10]);
-
 export function VirtualKeyboard(props: VirtualKeyboardProps) {
   const {
     activeNotes,
+    guideNotes,
+    feedbackNotes,
+    full88: controlledFull88,
+    onChangeFull88,
+    scrollLeftSync,
+    onScrollHorizontal,
     ffxivRangeMode,
     velocityConfig,
     keyboardLayout,
@@ -38,27 +52,31 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
   } = props;
 
   const [collapsed, setCollapsed] = useState(false);
-  const [full88, setFull88] = useState(false);
+  const [internalFull88, setInternalFull88] = useState(false);
+  const full88 = controlledFull88 ?? internalFull88;
+  const setFull88 = (next: boolean) => {
+    setInternalFull88(next);
+    onChangeFull88?.(next);
+  };
+
   const pointerDownNoteRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const syncingScrollRef = useRef(false);
 
-  const minNote = full88 ? 21 : 36; // A0-C8 or C2-C7
-  const maxNote = full88 ? 108 : 96;
+  const layout = useMemo(() => computeKeyLayout(full88), [full88]);
+  const { whiteKeys, blackKeys, whiteWidthPct, minWidthPx } = layout;
 
-  const { whiteKeys, blackKeys } = useMemo(() => {
-    const whites: number[] = [];
-    const blacks: { note: number; whiteIndex: number }[] = [];
-    let whiteCount = 0;
-
-    for (let n = minNote; n <= maxNote; n++) {
-      if (BLACK_NOTE_CLASSES.has(n % 12)) {
-        blacks.push({ note: n, whiteIndex: whiteCount - 1 });
-      } else {
-        whites.push(n);
-        whiteCount++;
-      }
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || scrollLeftSync === undefined) return;
+    if (Math.abs(el.scrollLeft - scrollLeftSync) > 1) {
+      syncingScrollRef.current = true;
+      el.scrollLeft = scrollLeftSync;
+      requestAnimationFrame(() => {
+        syncingScrollRef.current = false;
+      });
     }
-    return { whiteKeys: whites, blackKeys: blacks };
-  }, [minNote, maxNote]);
+  }, [scrollLeftSync]);
 
   const computeClickVelocity = (e: React.PointerEvent<HTMLButtonElement>): number => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -96,8 +114,6 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
       pointerDownNoteRef.current = null;
     }
   };
-
-  const whiteWidthPct = 100 / whiteKeys.length;
 
   return (
     <div className="border-t border-eorzea-border bg-eorzea-surface">
@@ -144,20 +160,40 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
       </div>
 
       {!collapsed && (
-        <div className="overflow-x-auto px-2 pb-2">
+        <div
+          ref={scrollRef}
+          onScroll={() => {
+            if (syncingScrollRef.current || !scrollRef.current) return;
+            onScrollHorizontal?.(scrollRef.current.scrollLeft);
+          }}
+          className="overflow-x-auto px-2 pb-2"
+        >
           <div
             className="relative mx-auto h-36 select-none"
-            style={{ minWidth: full88 ? '1180px' : '780px' }}
+            style={{ minWidth: `${minWidthPx}px` }}
           >
             {/* White Keys */}
             <div className="flex h-full w-full">
               {whiteKeys.map((note) => {
                 const colors = activeNotes.get(note);
                 const activeColor = colors && colors.length > 0 ? colors[colors.length - 1] : null;
+                const guide = guideNotes?.get(note);
+                const fb = feedbackNotes?.get(note);
                 const inFfxiv = note >= FFXIV_MIN_NOTE && note <= FFXIV_MAX_NOTE;
                 const outOfLimit = ffxivRangeMode && !inFfxiv;
                 const hint = getKeyHintForMidiNote(note, keyboardLayout, baseOctave, transpose);
                 const isC = note % 12 === 0;
+
+                const resolvedBg =
+                  fb === 'wrong'
+                    ? '#F87171'
+                    : fb === 'hit' || guide?.hit
+                      ? '#34D399'
+                      : activeColor
+                        ? activeColor
+                        : guide
+                          ? `${guide.color}CC`
+                          : undefined;
 
                 return (
                   <button
@@ -171,10 +207,11 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
                     onPointerLeave={() => handlePointerLeave(note)}
                     style={{
                       width: `${whiteWidthPct}%`,
-                      backgroundColor: activeColor ?? undefined,
+                      backgroundColor: resolvedBg,
+                      boxShadow: guide && !guide.hit ? `inset 0 0 0 2px ${guide.color}` : undefined,
                     }}
                     className={`relative flex h-full flex-col items-center justify-end rounded-b border-x border-b border-eorzea-bg/90 pb-1.5 transition-colors duration-75 ${
-                      activeColor
+                      resolvedBg
                         ? 'text-eorzea-bg'
                         : outOfLimit
                           ? 'cursor-not-allowed bg-[#1A1F2E] text-eorzea-muted/30'
@@ -183,6 +220,11 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
                   >
                     {inFfxiv && (
                       <span className="pointer-events-none absolute top-0 left-0 right-0 h-1 bg-eorzea-gold/80" />
+                    )}
+                    {guide?.folded && (
+                      <span className="pointer-events-none absolute top-1.5 text-[8px] font-bold text-eorzea-bg/90">
+                        8v
+                      </span>
                     )}
                     {hint && !outOfLimit && (
                       <span className="text-[10px] font-bold opacity-80">{hint}</span>
@@ -196,14 +238,25 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
             </div>
 
             {/* Black Keys */}
-            {blackKeys.map(({ note, whiteIndex }) => {
+            {blackKeys.map(({ note, leftPct, widthPct }) => {
               const colors = activeNotes.get(note);
               const activeColor = colors && colors.length > 0 ? colors[colors.length - 1] : null;
+              const guide = guideNotes?.get(note);
+              const fb = feedbackNotes?.get(note);
               const inFfxiv = note >= FFXIV_MIN_NOTE && note <= FFXIV_MAX_NOTE;
               const outOfLimit = ffxivRangeMode && !inFfxiv;
               const hint = getKeyHintForMidiNote(note, keyboardLayout, baseOctave, transpose);
-              const leftPct = (whiteIndex + 1) * whiteWidthPct - whiteWidthPct * 0.34;
-              const widthPct = whiteWidthPct * 0.68;
+
+              const resolvedBg =
+                fb === 'wrong'
+                  ? '#EF4444'
+                  : fb === 'hit' || guide?.hit
+                    ? '#10B981'
+                    : activeColor
+                      ? activeColor
+                      : guide
+                        ? guide.color
+                        : undefined;
 
               return (
                 <button
@@ -218,16 +271,21 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
                   style={{
                     left: `${leftPct}%`,
                     width: `${widthPct}%`,
-                    backgroundColor: activeColor ?? undefined,
+                    backgroundColor: resolvedBg,
                   }}
                   className={`absolute top-0 z-10 flex h-[60%] flex-col items-center justify-end rounded-b border border-eorzea-bg pb-1.5 shadow-md transition-colors duration-75 ${
-                    activeColor
+                    resolvedBg
                       ? 'text-eorzea-bg'
                       : outOfLimit
                         ? 'cursor-not-allowed bg-[#111520] text-eorzea-muted/20'
                         : 'bg-[#171E30] text-eorzea-muted hover:bg-[#242F49]'
                   }`}
                 >
+                  {guide?.folded && (
+                    <span className="pointer-events-none absolute top-1 text-[8px] font-bold text-eorzea-bg">
+                      8v
+                    </span>
+                  )}
                   {hint && !outOfLimit && (
                     <span className="text-[9px] font-semibold text-eorzea-ivory/80">{hint}</span>
                   )}

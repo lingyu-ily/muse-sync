@@ -11,6 +11,11 @@ services:
       SERVER_PORT: "3000"
       MAX_ROOMS: "${MAX_ROOMS:-100}"
       DEFAULT_MAX_PLAYERS: "${DEFAULT_MAX_PLAYERS:-8}"
+      # 內建 Audiveris PDF OMR 設定（建議容器配額 >= 1.5GB RAM）
+      OMR_ENABLED: "${OMR_ENABLED:-true}"
+      OMR_TIMEOUT_MS: "${OMR_TIMEOUT_MS:-180000}"
+      OMR_MAX_PAGES: "${OMR_MAX_PAGES:-20}"
+      OMR_CONCURRENCY: "${OMR_CONCURRENCY:-1}"
     volumes:
       # 可將客製 default.sf2 放入本機 ./soundfonts 目錄覆蓋預設音色包
       - ./soundfonts:/app/server/public/soundfonts
