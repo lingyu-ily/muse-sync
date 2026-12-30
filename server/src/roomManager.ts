@@ -6,6 +6,8 @@ import {
   getInstrument,
   getLoopBoundsMs,
   isValidInstrumentId,
+  isValidSustainReleasePreset,
+  normalizeSustainReleasePreset,
   type ChatMessage,
   type CountInState,
   type FfxivInstrumentId,
@@ -23,6 +25,7 @@ import {
   type RoomSoundFontState,
   type RoomSummary,
   type ScoreTransportCommand,
+  type SustainReleasePreset,
 } from '@muse-sync/shared';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -58,6 +61,7 @@ export interface JoinRoomInput {
   nickname: string;
   password?: string;
   instrument?: FfxivInstrumentId;
+  sustainRelease?: SustainReleasePreset;
   role?: MemberRole;
 }
 
@@ -327,6 +331,7 @@ export class RoomManager {
     const isHost = room.members.size === 0;
     const instrument: FfxivInstrumentId =
       input.instrument && isValidInstrumentId(input.instrument) ? input.instrument : 'harp';
+    const sustainRelease: SustainReleasePreset = normalizeSustainReleasePreset(input.sustainRelease);
     const role: MemberRole = input.role === 'listener' ? 'listener' : 'performer';
     const color = MEMBER_COLORS[room.nextColorIndex % MEMBER_COLORS.length];
     room.nextColorIndex++;
@@ -335,6 +340,7 @@ export class RoomManager {
       id: memberId,
       nickname: sanitizeNickname(input.nickname),
       instrument,
+      sustainRelease,
       role,
       isHost,
       color,
@@ -457,6 +463,24 @@ export class RoomManager {
     const systemMessage = this.makeSystemMessage(`${member.nickname} 切換樂器為「${inst.nameZh} (${inst.nameEn})」`);
     this.pushChat(room, systemMessage);
     return { member, systemMessage };
+  }
+
+  setSustainRelease(
+    codeRaw: string,
+    memberId: string,
+    sustainRelease: SustainReleasePreset
+  ): MemberState | null {
+    if (!isValidSustainReleasePreset(sustainRelease)) return null;
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return null;
+
+    if (member.sustainRelease === sustainRelease) {
+      return null;
+    }
+
+    member.sustainRelease = sustainRelease;
+    return member;
   }
 
   setRole(

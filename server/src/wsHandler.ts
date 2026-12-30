@@ -158,6 +158,7 @@ export function attachWebSocketHandler(
             nickname: msg.nickname,
             password: msg.password,
             instrument: msg.instrument,
+            sustainRelease: msg.sustainRelease,
             role: msg.role,
           });
           if (!res.ok) {
@@ -201,6 +202,14 @@ export function attachWebSocketHandler(
           if (res.systemMessage.text) {
             broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
           }
+          break;
+        }
+
+        case 'member:set_sustain_release': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.setSustainRelease(ctx.roomCode, ctx.id, msg.sustainRelease);
+          if (!member) return;
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member });
           break;
         }
 

@@ -1,4 +1,5 @@
 import type { FfxivInstrumentId } from './instruments.js';
+import type { SustainReleasePreset } from './sustain.js';
 import type {
   RoomScoreItem,
   RoomScorePlaybackState,
@@ -12,6 +13,7 @@ export interface MemberState {
   id: string;
   nickname: string;
   instrument: FfxivInstrumentId;
+  sustainRelease: SustainReleasePreset;
   role: MemberRole;
   isHost: boolean;
   color: string;
@@ -109,6 +111,7 @@ export type ClientMessage =
       nickname: string;
       password?: string;
       instrument?: FfxivInstrumentId;
+      sustainRelease?: SustainReleasePreset;
       role?: MemberRole;
     }
   | { type: 'room:leave' }
@@ -120,6 +123,7 @@ export type ClientMessage =
       maxPlayers?: number;
     }
   | { type: 'member:set_instrument'; instrument: FfxivInstrumentId }
+  | { type: 'member:set_sustain_release'; sustainRelease: SustainReleasePreset }
   | { type: 'member:set_role'; role: MemberRole }
   | { type: 'member:set_nickname'; nickname: string }
   | { type: 'host:kick'; targetId: string }

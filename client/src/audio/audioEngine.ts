@@ -1,10 +1,15 @@
 import {
   DEFAULT_SOUNDFONT_ID,
+  DEFAULT_SUSTAIN_RELEASE_PRESET,
+  cc72ToFallbackReleaseMultiplier,
   expandInstrumentNotes,
   getInstrument,
+  getSustainReleaseCc72,
+  getSustainReleaseFallbackMultiplier,
   type FfxivInstrumentId,
   type SoundFontCatalogEntry,
   type SoundFontCatalogResponse,
+  type SustainReleasePreset,
 } from '@muse-sync/shared';
 import { WorkletSynthesizer } from 'spessasynth_lib';
 import type { MIDIController } from 'spessasynth_core';
@@ -169,6 +174,7 @@ export class MuseAudioEngine {
   private accompanimentVolume = 0.65;
   private accompanimentMuted = false;
   private readonly mixer = new Map<string, MemberMixerState>();
+  private readonly memberSustainReleases = new Map<string, SustainReleasePreset>();
   private readonly activityLevels = new Map<string, number>();
   private usedChannels = new Set<number>();
   private totalAllocatedChannels = 16;
@@ -176,6 +182,7 @@ export class MuseAudioEngine {
   // Dedicated private audition channel & timers
   private previewChannel: number | null = null;
   private previewTimers: number[] = [];
+  private localPreviewSustainRelease: SustainReleasePreset = DEFAULT_SUSTAIN_RELEASE_PRESET;
 
   // Concurrency control for SoundFont switching
   private loadToken = 0;
@@ -292,6 +299,15 @@ export class MuseAudioEngine {
     this.compressor = compressor;
     this.fallback = new FallbackSynth(ctx, masterGain);
     this.recorder = new EnsembleRecorder(ctx, compressor);
+
+    // Sync any sustain release presets configured before AudioContext creation
+    for (const [memberId, preset] of this.memberSustainReleases.entries()) {
+      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+    }
+    this.fallback.setReleaseMultiplier(
+      '__preview',
+      getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
+    );
 
     if (ctx.state === 'suspended') {
       try {
@@ -849,6 +865,11 @@ export class MuseAudioEngine {
           this.synth.programChange(ch, inst.gmProgram);
         }
         this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
+        this.synth.controllerChange(
+          ch,
+          72 as MIDIController,
+          getSustainReleaseCc72(this.localPreviewSustainRelease)
+        );
         midiCh?.setSystemParameter('isMuted', false);
         midiCh?.setSystemParameter('gain', 0.92);
       } catch {
@@ -856,6 +877,10 @@ export class MuseAudioEngine {
       }
     } else if (this.fallback) {
       this.fallback.setChannelVolume('__preview', 0.92);
+      this.fallback.setReleaseMultiplier(
+        '__preview',
+        getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
+      );
     }
 
     // Build musical audition sequence tailored to the selected FFXIV instrument
@@ -983,13 +1008,61 @@ export class MuseAudioEngine {
       };
       this.bindings.set(memberId, binding);
       this.applyInstrumentToChannel(binding);
+      this.applySustainReleaseToBinding(memberId, binding);
       this.applyMixerToMember(memberId);
     } else if (binding.instrument !== instrument) {
       this.allNotesOff(memberId);
       binding.instrument = instrument;
       this.applyInstrumentToChannel(binding);
+      this.applySustainReleaseToBinding(memberId, binding);
     }
     return binding;
+  }
+
+  private applySustainReleaseToBinding(memberId: string, binding: MemberChannelBinding): void {
+    const preset = this.memberSustainReleases.get(memberId) ?? DEFAULT_SUSTAIN_RELEASE_PRESET;
+    if (this.synth) {
+      try {
+        this.synth.controllerChange(
+          binding.midiChannel,
+          72 as MIDIController,
+          getSustainReleaseCc72(preset)
+        );
+      } catch {
+        // ignore
+      }
+    }
+    if (this.fallback) {
+      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+    }
+  }
+
+  setMemberSustainRelease(memberId: string, preset: SustainReleasePreset): void {
+    this.memberSustainReleases.set(memberId, preset);
+    const binding = this.bindings.get(memberId);
+    if (binding) {
+      this.applySustainReleaseToBinding(memberId, binding);
+    } else if (this.fallback) {
+      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+    }
+  }
+
+  setLocalPreviewSustainRelease(preset: SustainReleasePreset): void {
+    this.localPreviewSustainRelease = preset;
+    if (this.previewChannel !== null && this.synth) {
+      try {
+        this.synth.controllerChange(
+          this.previewChannel,
+          72 as MIDIController,
+          getSustainReleaseCc72(preset)
+        );
+      } catch {
+        // ignore
+      }
+    }
+    if (this.fallback) {
+      this.fallback.setReleaseMultiplier('__preview', getSustainReleaseFallbackMultiplier(preset));
+    }
   }
 
   private applyInstrumentToChannel(binding: MemberChannelBinding): void {
@@ -1013,6 +1086,7 @@ export class MuseAudioEngine {
   private resyncAllBindings(): void {
     for (const [memberId, binding] of this.bindings.entries()) {
       this.applyInstrumentToChannel(binding);
+      this.applySustainReleaseToBinding(memberId, binding);
       this.applyMixerToMember(memberId);
     }
     for (const [trackKey, acc] of this.accompanimentBindings.entries()) {
@@ -1028,7 +1102,9 @@ export class MuseAudioEngine {
       this.bindings.delete(memberId);
     }
     this.mixer.delete(memberId);
+    this.memberSustainReleases.delete(memberId);
     this.activityLevels.delete(memberId);
+    this.fallback?.removeChannel(memberId);
   }
 
   setMasterVolume(vol: number): void {
@@ -1135,8 +1211,12 @@ export class MuseAudioEngine {
     if (this.synth && this.sfInfo.status === 'sf2' && binding) {
       this.synth.controllerChange(binding.midiChannel, controller as MIDIController, value);
     }
-    if (this.fallback && controller === 64) {
-      this.fallback.setSustain(memberId, value >= 64);
+    if (this.fallback) {
+      if (controller === 64) {
+        this.fallback.setSustain(memberId, value >= 64);
+      } else if (controller === 72) {
+        this.fallback.setReleaseMultiplier(memberId, cc72ToFallbackReleaseMultiplier(value));
+      }
     }
   }
 

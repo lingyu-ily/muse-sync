@@ -22,6 +22,7 @@ export class FallbackSynth {
   private readonly voices = new Map<string, Map<number, ActiveVoice[]>>();
   private readonly sustainState = new Map<string, boolean>();
   private readonly pitchBendState = new Map<string, number>();
+  private readonly releaseMultipliers = new Map<string, number>();
   private noiseBuffer: AudioBuffer | null = null;
 
   constructor(ctx: AudioContext, destination: AudioNode) {
@@ -55,6 +56,28 @@ export class FallbackSynth {
   setChannelVolume(channelKey: string, volume: number): void {
     const gain = this.getChannelGain(channelKey);
     gain.gain.setTargetAtTime(Math.max(0, Math.min(1.5, volume)), this.ctx.currentTime, 0.015);
+  }
+
+  setReleaseMultiplier(channelKey: string, multiplier: number): void {
+    const clamped = Math.max(0.15, Math.min(4.0, Number.isFinite(multiplier) ? multiplier : 1.0));
+    this.releaseMultipliers.set(channelKey, clamped);
+  }
+
+  removeChannel(channelKey: string): void {
+    this.allNotesOff(channelKey);
+    this.sustainState.delete(channelKey);
+    this.pitchBendState.delete(channelKey);
+    this.releaseMultipliers.delete(channelKey);
+    this.voices.delete(channelKey);
+    const gain = this.channelGains.get(channelKey);
+    if (gain) {
+      try {
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.channelGains.delete(channelKey);
+    }
   }
 
   setSustain(channelKey: string, active: boolean): void {
@@ -232,7 +255,8 @@ export class FallbackSynth {
         if (stopped) return;
         stopped = true;
         const t = this.ctx.currentTime;
-        const rel = immediate ? 0.02 : release;
+        const mult = this.releaseMultipliers.get(channelKey) ?? 1;
+        const rel = immediate ? 0.02 : Math.max(0.03, Math.min(4.0, release * mult));
         env.gain.cancelScheduledValues(t);
         env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
         env.gain.exponentialRampToValueAtTime(0.0001, t + rel);

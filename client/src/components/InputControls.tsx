@@ -1,4 +1,10 @@
-import type { VelocityConfig, VelocityCurve } from '@muse-sync/shared';
+import {
+  SUSTAIN_RELEASE_OPTIONS,
+  getSustainReleaseOption,
+  type SustainReleasePreset,
+  type VelocityConfig,
+  type VelocityCurve,
+} from '@muse-sync/shared';
 import { Keyboard, OctagonX, Piano, Sliders } from 'lucide-react';
 import type { KeyboardLayoutMode } from '../input/keyboardMap.js';
 import type { MidiDeviceInfo } from '../input/midiManager.js';
@@ -15,11 +21,13 @@ interface InputControlsProps {
   keyboardLayout: KeyboardLayoutMode;
   baseOctave: number;
   transpose: number;
+  sustainRelease: SustainReleasePreset;
   sustainActive: boolean;
   onSelectMidiDevice: (id: string) => void;
   onSelectMidiChannel: (ch: number) => void;
   onChangeVelocity: (patch: Partial<VelocityConfig>) => void;
   onToggleFfxivRange: (enabled: boolean) => void;
+  onChangeSustainRelease: (preset: SustainReleasePreset) => void;
   onChangeKeyboardLayout: (mode: KeyboardLayoutMode) => void;
   onChangeOctave: (oct: number) => void;
   onChangeTranspose: (semi: number) => void;
@@ -39,11 +47,13 @@ export function InputControls(props: InputControlsProps) {
     keyboardLayout,
     baseOctave,
     transpose,
+    sustainRelease,
     sustainActive,
     onSelectMidiDevice,
     onSelectMidiChannel,
     onChangeVelocity,
     onToggleFfxivRange,
+    onChangeSustainRelease,
     onChangeKeyboardLayout,
     onChangeOctave,
     onChangeTranspose,
@@ -191,6 +201,37 @@ export function InputControls(props: InputControlsProps) {
               }`}
             />
           </button>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-eorzea-muted">
+            <span>延音設定 (Release)</span>
+            <span className="font-medium text-eorzea-goldBright">
+              {getSustainReleaseOption(sustainRelease).descriptionZh}
+            </span>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="延音設定"
+            className="grid grid-cols-3 rounded border border-eorzea-border bg-eorzea-bg/60 p-0.5"
+          >
+            {SUSTAIN_RELEASE_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={sustainRelease === option.id}
+                onClick={() => onChangeSustainRelease(option.id)}
+                className={`rounded py-1 text-[11px] font-medium transition-colors duration-150 ${
+                  sustainRelease === option.id
+                    ? 'bg-eorzea-gold/25 text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
+                }`}
+              >
+                {option.labelZh}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-eorzea-muted">

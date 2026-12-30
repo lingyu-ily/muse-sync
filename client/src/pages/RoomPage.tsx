@@ -3,6 +3,7 @@ import {
   DEFAULT_VELOCITY_CONFIG,
   applyRangeLimit,
   createDefaultPlaybackState,
+  normalizeSustainReleasePreset,
   resolveVelocity,
   type ChatMessage,
   type CountInState,
@@ -16,6 +17,7 @@ import {
   type RoomScoreState,
   type RoomSettings,
   type RoomSoundFontState,
+  type SustainReleasePreset,
   type VelocityConfig,
 } from '@muse-sync/shared';
 import {
@@ -69,6 +71,7 @@ interface StoredPrefs {
   instrument?: FfxivInstrumentId;
   velocityConfig?: VelocityConfig;
   ffxivRangeMode?: boolean;
+  sustainRelease?: SustainReleasePreset;
   keyboardLayout?: KeyboardLayoutMode;
   baseOctave?: number;
 }
@@ -121,6 +124,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     prefs.velocityConfig ?? DEFAULT_VELOCITY_CONFIG
   );
   const [ffxivRangeMode, setFfxivRangeMode] = useState<boolean>(prefs.ffxivRangeMode ?? false);
+  const [sustainRelease, setSustainRelease] = useState<SustainReleasePreset>(() =>
+    normalizeSustainReleasePreset(prefs.sustainRelease)
+  );
   const [keyboardLayout, setKeyboardLayout] = useState<KeyboardLayoutMode>(prefs.keyboardLayout ?? 'piano');
   const [baseOctave, setBaseOctave] = useState<number>(prefs.baseOctave ?? 3);
   const [transpose, setTranspose] = useState<number>(0);
@@ -179,6 +185,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const membersRef = useRef(members);
   const instrumentRef = useRef(instrument);
   const ffxivRangeRef = useRef(ffxivRangeMode);
+  const sustainReleaseRef = useRef(sustainRelease);
   const velocityRef = useRef(velocityConfig);
   const keyboardLayoutRef = useRef(keyboardLayout);
   const baseOctaveRef = useRef(baseOctave);
@@ -203,6 +210,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   isHostRef.current = isHost;
   instrumentRef.current = instrument;
   ffxivRangeRef.current = ffxivRangeMode;
+  sustainReleaseRef.current = sustainRelease;
   velocityRef.current = velocityConfig;
   keyboardLayoutRef.current = keyboardLayout;
   baseOctaveRef.current = baseOctave;
@@ -215,6 +223,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         instrument,
         velocityConfig,
         ffxivRangeMode,
+        sustainRelease,
         keyboardLayout,
         baseOctave,
       };
@@ -222,7 +231,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     } catch {
       // ignore storage quota errors
     }
-  }, [instrument, velocityConfig, ffxivRangeMode, keyboardLayout, baseOctave]);
+  }, [instrument, velocityConfig, ffxivRangeMode, sustainRelease, keyboardLayout, baseOctave]);
+
+  // Keep local audio engine & private audition synced with sustain release preference
+  useEffect(() => {
+    audioEngine.setMemberSustainRelease(selfId || 'local', sustainRelease);
+    audioEngine.setLocalPreviewSustainRelease(sustainRelease);
+  }, [selfId, sustainRelease]);
 
   const rebuildActiveNotesVisual = useCallback(() => {
     const colorMap = new Map<string, string>();
@@ -474,6 +489,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         nickname,
         password: pw,
         instrument: instrumentRef.current,
+        sustainRelease: sustainReleaseRef.current,
         role: 'performer',
       });
     },
@@ -493,6 +509,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           setSelfId(msg.state.selfId);
           setSettings(msg.state.settings);
           setMembers(msg.state.members);
+          for (const m of msg.state.members) {
+            audioEngine.setMemberSustainRelease(m.id, normalizeSustainReleasePreset(m.sustainRelease));
+          }
           setMessages(msg.state.chatHistory);
           setMetronome(msg.state.metronome);
           setReadyCheck(msg.state.readyCheck);
@@ -541,6 +560,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           break;
         }
         case 'member:joined': {
+          audioEngine.setMemberSustainRelease(
+            msg.member.id,
+            normalizeSustainReleasePreset(msg.member.sustainRelease)
+          );
           setMembers((prev) => [...prev.filter((m) => m.id !== msg.member.id), msg.member]);
           break;
         }
@@ -556,6 +579,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           break;
         }
         case 'member:updated': {
+          audioEngine.setMemberSustainRelease(
+            msg.member.id,
+            normalizeSustainReleasePreset(msg.member.sustainRelease)
+          );
           setMembers((prev) => prev.map((m) => (m.id === msg.member.id ? msg.member : m)));
           break;
         }
@@ -671,6 +698,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         nickname,
         password: initialPassword,
         instrument: instrumentRef.current,
+        sustainRelease: sustainReleaseRef.current,
         role: 'performer',
       });
     });
@@ -955,6 +983,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const handleSelectInstrument = (next: FfxivInstrumentId) => {
     setInstrument(next);
     wsRef.current?.send({ type: 'member:set_instrument', instrument: next });
+  };
+
+  const handleChangeSustainRelease = (next: SustainReleasePreset) => {
+    setSustainRelease(next);
+    audioEngine.setMemberSustainRelease(selfIdRef.current || 'local', next);
+    audioEngine.setLocalPreviewSustainRelease(next);
+    wsRef.current?.send({ type: 'member:set_sustain_release', sustainRelease: next });
   };
 
   const handleCopyInvite = async () => {
@@ -1493,11 +1528,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             keyboardLayout={keyboardLayout}
             baseOctave={baseOctave}
             transpose={transpose}
+            sustainRelease={sustainRelease}
             sustainActive={sustainActive}
             onSelectMidiDevice={setSelectedMidiDevice}
             onSelectMidiChannel={setMidiChannelFilter}
             onChangeVelocity={(patch) => setVelocityConfig((prev) => ({ ...prev, ...patch }))}
             onToggleFfxivRange={setFfxivRangeMode}
+            onChangeSustainRelease={handleChangeSustainRelease}
             onChangeKeyboardLayout={setKeyboardLayout}
             onChangeOctave={setBaseOctave}
             onChangeTranspose={setTranspose}

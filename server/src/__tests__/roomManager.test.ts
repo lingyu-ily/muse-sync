@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_SUSTAIN_RELEASE_PRESET,
   FFXIV_INSTRUMENTS,
   INSTRUMENT_CATEGORIES,
+  SUSTAIN_RELEASE_OPTIONS,
   applyRangeLimit,
+  cc72ToFallbackReleaseMultiplier,
   expandInstrumentNotes,
+  getSustainReleaseCc72,
+  getSustainReleaseFallbackMultiplier,
+  isValidSustainReleasePreset,
+  normalizeSustainReleasePreset,
   resolveVelocity,
 } from '@muse-sync/shared';
 import { RoomManager } from '../roomManager.js';
@@ -57,6 +64,34 @@ describe('FFXIV Instruments & Velocity Engine (shared)', () => {
     expect(lin).toBe(64);
     expect(soft).toBeGreaterThan(lin);
     expect(hard).toBeLessThan(lin);
+  });
+
+  it('maps sustain release presets (short / medium / long) monotonically to CC72 and fallback multipliers', () => {
+    expect(DEFAULT_SUSTAIN_RELEASE_PRESET).toBe('medium');
+    expect(SUSTAIN_RELEASE_OPTIONS.map((o) => o.id)).toEqual(['short', 'medium', 'long']);
+    expect(isValidSustainReleasePreset('short')).toBe(true);
+    expect(isValidSustainReleasePreset('medium')).toBe(true);
+    expect(isValidSustainReleasePreset('long')).toBe(true);
+    expect(isValidSustainReleasePreset('invalid')).toBe(false);
+    expect(normalizeSustainReleasePreset('unknown')).toBe('medium');
+
+    const ccShort = getSustainReleaseCc72('short');
+    const ccMed = getSustainReleaseCc72('medium');
+    const ccLong = getSustainReleaseCc72('long');
+    expect(ccMed).toBe(64);
+    expect(ccShort).toBeLessThan(ccMed);
+    expect(ccLong).toBeGreaterThan(ccMed);
+
+    const fbShort = getSustainReleaseFallbackMultiplier('short');
+    const fbMed = getSustainReleaseFallbackMultiplier('medium');
+    const fbLong = getSustainReleaseFallbackMultiplier('long');
+    expect(fbMed).toBe(1.0);
+    expect(fbShort).toBeLessThan(fbMed);
+    expect(fbLong).toBeGreaterThan(fbMed);
+
+    expect(cc72ToFallbackReleaseMultiplier(64)).toBe(1.0);
+    expect(cc72ToFallbackReleaseMultiplier(0)).toBeLessThan(1.0);
+    expect(cc72ToFallbackReleaseMultiplier(127)).toBeGreaterThan(1.0);
   });
 });
 
@@ -282,5 +317,44 @@ describe('RoomManager', () => {
       expect(transferred.soundfont.soundfontId).toBeNull();
       expect(transferred.soundfont.hostName).toBe('新房主候選');
     }
+  });
+
+  it('tracks per-member sustainRelease preset on join, updates cleanly, and shares with late joiners', () => {
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '延音同步測試室' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+
+    // Default when omitted -> medium
+    const p1 = rm.joinRoom('p1', { code, nickname: '鋼琴手' });
+    expect(p1.ok).toBe(true);
+    if (!p1.ok) return;
+    expect(p1.member.sustainRelease).toBe('medium');
+
+    // Explicit preset on join -> long
+    const p2 = rm.joinRoom('p2', { code, nickname: '豎琴手', sustainRelease: 'long' });
+    expect(p2.ok).toBe(true);
+    if (!p2.ok) return;
+    expect(p2.member.sustainRelease).toBe('long');
+
+    // Redundant update returns null (no broadcast spam)
+    expect(rm.setSustainRelease(code, 'p1', 'medium')).toBeNull();
+
+    // Valid update returns updated MemberState
+    const updated = rm.setSustainRelease(code, 'p1', 'short');
+    expect(updated).not.toBeNull();
+    expect(updated?.sustainRelease).toBe('short');
+
+    // Invalid preset ignored
+    expect(rm.setSustainRelease(code, 'p1', 'invalid' as 'short')).toBeNull();
+
+    // Late joiner receives current presets for all existing members
+    const p3 = rm.joinRoom('p3', { code, nickname: '新聽眾', role: 'listener' });
+    expect(p3.ok).toBe(true);
+    if (!p3.ok) return;
+    const byId = new Map(p3.state.members.map((m) => [m.id, m]));
+    expect(byId.get('p1')?.sustainRelease).toBe('short');
+    expect(byId.get('p2')?.sustainRelease).toBe('long');
+    expect(byId.get('p3')?.sustainRelease).toBe('medium');
   });
 });
