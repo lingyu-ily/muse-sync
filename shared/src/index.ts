@@ -3,3 +3,4 @@ export * from './velocity.js';
 export * from './score.js';
 export * from './scoreHelpers.js';
 export * from './protocol.js';
+export * from './soundfonts.js';

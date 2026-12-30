@@ -1,0 +1,821 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import {
+  formatSoundFontSize,
+  getInstrument,
+  type FfxivInstrumentId,
+  type SoundFontCatalogEntry,
+  type SoundFontCatalogResponse,
+} from '@muse-sync/shared';
+import {
+  AlertCircle,
+  Check,
+  CloudDownload,
+  Database,
+  FileAudio,
+  HardDrive,
+  Loader2,
+  Music,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  Volume2,
+  Waves,
+  X,
+} from 'lucide-react';
+import { audioEngine, type SoundFontInfo } from '../audio/audioEngine.js';
+import {
+  clearAllCatalogCache,
+  deleteCatalogCache,
+  getSoundFontStorageSummary,
+  type SoundFontStorageSummary,
+} from '../audio/soundfontStorage.js';
+
+interface SoundFontModalProps {
+  open: boolean;
+  onClose: () => void;
+  sfInfo: SoundFontInfo;
+  currentInstrument: FfxivInstrumentId;
+  onAudioUnlocked: () => void;
+}
+
+const REVERB_PRESETS: readonly { label: string; value: number }[] = [
+  { label: '乾聲', value: 0 },
+  { label: '室內', value: 0.6 },
+  { label: '音樂廳', value: 1.0 },
+  { label: '大教堂', value: 1.6 },
+];
+
+export function SoundFontModal({
+  open,
+  onClose,
+  sfInfo,
+  currentInstrument,
+  onAudioUnlocked,
+}: SoundFontModalProps) {
+  const [tab, setTab] = useState<'catalog' | 'custom'>('catalog');
+  const [catalog, setCatalog] = useState<SoundFontCatalogResponse | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [storage, setStorage] = useState<SoundFontStorageSummary>({
+    cachedCatalog: [],
+    customBanks: [],
+    catalogCacheBytes: 0,
+    customBanksBytes: 0,
+    totalBytes: 0,
+  });
+  const [reverbLevel, setReverbLevel] = useState<number>(() => audioEngine.getReverbLevel());
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [auditioning, setAuditioning] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const auditionTimerRef = useRef<number | null>(null);
+
+  const currentInst = getInstrument(currentInstrument);
+
+  const refreshData = useCallback(async () => {
+    setCatalogLoading(true);
+    try {
+      const [cat, summary] = await Promise.all([
+        audioEngine.fetchServerCatalog(),
+        getSoundFontStorageSummary(),
+      ]);
+      if (cat) setCatalog(cat);
+      setStorage(summary);
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setActionError(null);
+    setReverbLevel(audioEngine.getReverbLevel());
+    void refreshData();
+  }, [open, refreshData]);
+
+  // Refresh cache/catalog state whenever a SoundFont finishes switching
+  useEffect(() => {
+    if (!open) return;
+    if (sfInfo.status === 'sf2') {
+      void refreshData();
+    }
+  }, [open, sfInfo.status, sfInfo.activeId, refreshData]);
+
+  // Close on Escape
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    return () => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+      }
+    };
+  }, []);
+
+  const cachedIdSet = useMemo(
+    () => new Set(storage.cachedCatalog.map((c) => c.id)),
+    [storage.cachedCatalog]
+  );
+
+  const groupedCatalog = useMemo(() => {
+    const items = catalog?.items ?? [];
+    return {
+      core: items.filter((i) => i.tier === 'core'),
+      flagship: items.filter((i) => i.tier === 'flagship'),
+      local: items.filter((i) => i.tier === 'server-local'),
+    };
+  }, [catalog]);
+
+  if (!open) return null;
+
+  const handleSelectCatalog = async (entry: SoundFontCatalogEntry) => {
+    setActionError(null);
+    try {
+      await audioEngine.selectServerSoundFont(entry);
+      onAudioUnlocked();
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '切換 SoundFont 失敗');
+    }
+  };
+
+  const handleSelectCustom = async (id: string) => {
+    setActionError(null);
+    try {
+      await audioEngine.selectCustomSoundFont(id);
+      onAudioUnlocked();
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '載入自訂 SoundFont 失敗');
+    }
+  };
+
+  const handleImportFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter((f) => /\.(sf2|sf3)$/i.test(f.name));
+    if (files.length === 0) {
+      setActionError('請選擇副檔名為 .sf2 或 .sf3 的 SoundFont 檔案');
+      return;
+    }
+    setActionError(null);
+    setUploading(true);
+    try {
+      for (const file of files) {
+        await audioEngine.importCustomSoundFont(file);
+      }
+      onAudioUnlocked();
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '匯入自訂音色檔失敗');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void handleImportFiles(e.target.files);
+    }
+    e.target.value = '';
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void handleImportFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleDeleteCustom = async (id: string) => {
+    setActionError(null);
+    try {
+      await audioEngine.deleteCustomSoundFont(id);
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '刪除自訂音色失敗');
+    }
+  };
+
+  const handleDeleteCatalogCache = async (id: string) => {
+    await deleteCatalogCache(id);
+    await refreshData();
+  };
+
+  const handleClearAllCache = async () => {
+    await clearAllCatalogCache();
+    await refreshData();
+  };
+
+  const handleResetDefault = async () => {
+    setActionError(null);
+    try {
+      await audioEngine.resetToDefaultSoundFont();
+      onAudioUnlocked();
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '還原預設音色失敗');
+    }
+  };
+
+  const handlePreview = async () => {
+    setActionError(null);
+    setAuditioning(true);
+    try {
+      await audioEngine.previewInstrument(currentInstrument);
+      onAudioUnlocked();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '試聽失敗');
+    }
+    if (auditionTimerRef.current !== null) {
+      window.clearTimeout(auditionTimerRef.current);
+    }
+    auditionTimerRef.current = window.setTimeout(() => {
+      setAuditioning(false);
+    }, 1250);
+  };
+
+  const handleReverbChange = (next: number) => {
+    const clamped = Math.max(0, Math.min(2.0, Math.round(next * 100) / 100));
+    setReverbLevel(clamped);
+    audioEngine.setReverbLevel(clamped);
+  };
+
+  const formatProgressText = (info: SoundFontInfo): string => {
+    if (!info.progress) return '處理中...';
+    const { phase, percent, loadedBytes, totalBytes } = info.progress;
+    if (phase === 'decoding') return '正在解碼音色庫至音訊引擎...';
+    const label = phase === 'server-download' ? '伺服器從鏡像下載中' : '傳輸至瀏覽器';
+    if (loadedBytes && totalBytes && totalBytes > 0) {
+      return `${label} ${percent}% (${formatSoundFontSize(loadedBytes)} / ${formatSoundFontSize(totalBytes)})`;
+    }
+    return `${label} ${percent}%`;
+  };
+
+  const renderCatalogCard = (entry: SoundFontCatalogEntry) => {
+    const isActive = sfInfo.status === 'sf2' && sfInfo.activeId === entry.id;
+    const isLoadingThis = sfInfo.status === 'loading' && sfInfo.activeId === entry.id;
+    const isCached = cachedIdSet.has(entry.id);
+    const cannotDownload =
+      !isCached && entry.availability === 'remote' && catalog?.onDemandEnabled === false;
+
+    const progressPercent = isLoadingThis
+      ? sfInfo.progress?.percent ?? 0
+      : entry.availability === 'downloading'
+        ? entry.downloadProgress?.percent ?? 0
+        : null;
+
+    return (
+      <div
+        key={entry.id}
+        className={`flex flex-col justify-between rounded-lg border p-3 transition-colors duration-150 ${
+          isActive
+            ? 'border-eorzea-gold bg-eorzea-gold/10 shadow-[0_0_16px_rgba(205,169,92,0.12)]'
+            : isLoadingThis
+              ? 'border-eorzea-aether/70 bg-eorzea-aether/5'
+              : 'border-eorzea-border bg-eorzea-bg/65 hover:border-eorzea-goldDim/70'
+        }`}
+      >
+        <div>
+          {/* Title row */}
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h4 className="truncate text-sm font-semibold text-eorzea-ivory">{entry.name}</h4>
+                {entry.recommended && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-eorzea-gold/20 px-1.5 py-0.5 text-[10px] font-semibold text-eorzea-goldBright">
+                    <Sparkles className="h-2.5 w-2.5" />
+                    推薦
+                  </span>
+                )}
+                {isActive && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    <Check className="h-2.5 w-2.5" />
+                    使用中
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-eorzea-muted">{entry.description}</p>
+            </div>
+          </div>
+
+          {/* Tags */}
+          <div className="mt-2 flex flex-wrap gap-1">
+            {entry.tags.map((tag) => (
+              <span
+                key={tag}
+                className="rounded border border-eorzea-border/80 bg-eorzea-surface/80 px-1.5 py-0.5 text-[10px] text-eorzea-ivory/85"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Metadata & Actions */}
+        <div className="mt-3 space-y-2 border-t border-eorzea-border/60 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-eorzea-muted">
+            <span className="tabular-nums">
+              <strong className="font-semibold uppercase text-eorzea-ivory/90">{entry.format}</strong>
+              {' · '}
+              {formatSoundFontSize(entry.actualSizeBytes ?? entry.sizeBytes)}
+              {entry.uncompressedHintMB ? ` (≈${entry.uncompressedHintMB} MB 採樣)` : ''}
+            </span>
+            <span className="text-[10px] opacity-80">{entry.license}</span>
+          </div>
+
+          {progressPercent !== null && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-eorzea-aether">
+                <span className="truncate">
+                  {isLoadingThis ? formatProgressText(sfInfo) : `伺服器下載中 ${progressPercent}%`}
+                </span>
+                <span className="tabular-nums font-semibold">{progressPercent}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-eorzea-surface">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-all duration-200"
+                  style={{ width: `${Math.max(4, progressPercent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2">
+            {/* Availability status badge */}
+            <div className="flex items-center gap-1 text-[11px]">
+              {isCached ? (
+                <span className="inline-flex items-center gap-1 text-emerald-300">
+                  <Database className="h-3 w-3" />
+                  瀏覽器已快取（秒切）
+                </span>
+              ) : entry.availability === 'ready' ? (
+                <span className="inline-flex items-center gap-1 text-eorzea-aether">
+                  <HardDrive className="h-3 w-3" />
+                  伺服器就緒
+                </span>
+              ) : cannotDownload ? (
+                <span className="inline-flex items-center gap-1 text-amber-300/80">
+                  <AlertCircle className="h-3 w-3" />
+                  未開放按需下載
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-eorzea-muted">
+                  <CloudDownload className="h-3 w-3" />
+                  按需下載並快取
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {isCached && (
+                <button
+                  type="button"
+                  title="清除此音色庫的瀏覽器快取"
+                  onClick={() => void handleDeleteCatalogCache(entry.id)}
+                  className="rounded border border-eorzea-border/70 p-1 text-eorzea-muted transition-colors hover:border-red-500/50 hover:text-red-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={isActive || isLoadingThis || cannotDownload}
+                onClick={() => void handleSelectCatalog(entry)}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
+                  isActive
+                    ? 'cursor-default border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : isLoadingThis
+                      ? 'cursor-wait border border-eorzea-aether/40 bg-eorzea-aether/15 text-eorzea-aether'
+                      : cannotDownload
+                        ? 'cursor-not-allowed border border-eorzea-border bg-eorzea-surface text-eorzea-muted opacity-50'
+                        : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                }`}
+              >
+                {isLoadingThis ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    載入中
+                  </>
+                ) : isActive ? (
+                  '使用中'
+                ) : isCached || entry.availability === 'ready' ? (
+                  '套用音色'
+                ) : (
+                  '下載並套用'
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-6"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="soundfont-modal-title"
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-eorzea-gold/40 bg-eorzea-surface text-eorzea-ivory shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-bg/70 px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <FileAudio className="h-5 w-5 text-eorzea-goldBright" />
+            <div>
+              <h2 id="soundfont-modal-title" className="font-display text-base font-bold text-eorzea-goldBright">
+                高品質 SoundFont 音色庫管理
+              </h2>
+              <p className="text-[11px] text-eorzea-muted">
+                支援原生 SF2 / SF3 高品質採樣、瀏覽器快取秒切、本地私密試聽與空間殘響調整
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            aria-label="關閉音色庫管理視窗"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-eorzea-muted transition-colors hover:bg-eorzea-elevated hover:text-eorzea-ivory"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Active Status, Private Audition & Reverb Bar */}
+        <div className="grid grid-cols-1 gap-3 border-b border-eorzea-border bg-eorzea-bg/40 px-5 py-3 md:grid-cols-2">
+          {/* Active SoundFont & Audition */}
+          <div className="flex flex-col justify-between gap-2 rounded-lg border border-eorzea-border/80 bg-eorzea-surface/70 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-eorzea-muted">
+                  目前啟用音色引擎
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      sfInfo.status === 'sf2'
+                        ? 'bg-emerald-400'
+                        : sfInfo.status === 'loading'
+                          ? 'animate-pulse bg-eorzea-aether'
+                          : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="truncate text-sm font-semibold text-eorzea-ivory">{sfInfo.name}</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={sfInfo.status === 'loading'}
+                onClick={() => void handlePreview()}
+                title="僅在您的裝置上私密試聽目前選擇的樂器，不會傳送給房間其他成員"
+                className={`flex shrink-0 items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                  auditioning
+                    ? 'border-eorzea-aether bg-eorzea-aether/20 text-eorzea-aether'
+                    : 'border-eorzea-gold/60 bg-eorzea-gold/15 text-eorzea-goldBright hover:bg-eorzea-gold/25'
+                } disabled:opacity-50`}
+              >
+                <Volume2 className={`h-3.5 w-3.5 ${auditioning ? 'animate-pulse' : ''}`} />
+                試聽：{currentInst.nameZh}
+              </button>
+            </div>
+
+            {sfInfo.status === 'loading' && sfInfo.progress && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-eorzea-aether">
+                  <span className="truncate">{formatProgressText(sfInfo)}</span>
+                  <span className="tabular-nums font-semibold">{sfInfo.progress.percent}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-eorzea-bg">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-all duration-200"
+                    style={{ width: `${Math.max(4, sfInfo.progress.percent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Reverb Control */}
+          <div className="flex flex-col justify-between gap-2 rounded-lg border border-eorzea-border/80 bg-eorzea-surface/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-eorzea-ivory">
+                <Waves className="h-3.5 w-3.5 text-eorzea-aether" />
+                空間殘響 (Reverb)
+              </span>
+              <span className="tabular-nums text-xs font-semibold text-eorzea-goldBright">
+                {Math.round(reverbLevel * 100)}%
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                aria-label="空間殘響強度"
+                min={0}
+                max={200}
+                step={5}
+                value={Math.round(reverbLevel * 100)}
+                onChange={(e) => handleReverbChange(Number(e.target.value) / 100)}
+                className="flex-1"
+              />
+            </div>
+
+            <div className="grid grid-cols-4 gap-1">
+              {REVERB_PRESETS.map((preset) => {
+                const active = Math.abs(reverbLevel - preset.value) < 0.05;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => handleReverbChange(preset.value)}
+                    className={`rounded py-1 text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-eorzea-aether/25 text-eorzea-aether ring-1 ring-eorzea-aether/50'
+                        : 'bg-eorzea-bg/70 text-eorzea-muted hover:text-eorzea-ivory'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Error Banner */}
+        {(actionError || sfInfo.error) && (
+          <div className="flex items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-200">
+            <span className="flex items-center gap-1.5">
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+              {actionError || sfInfo.error}
+            </span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-red-300 hover:text-red-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Tabs */}
+        <div className="flex items-center justify-between border-b border-eorzea-border px-5 text-xs">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTab('catalog')}
+              className={`flex items-center gap-1.5 border-b-2 px-3 py-2.5 font-semibold transition-colors ${
+                tab === 'catalog'
+                  ? 'border-eorzea-gold text-eorzea-goldBright'
+                  : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+              }`}
+            >
+              <Music className="h-3.5 w-3.5" />
+              精選與旗艦音色庫
+              {catalog && <span className="tabular-nums opacity-75">({catalog.items.length})</span>}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('custom')}
+              className={`flex items-center gap-1.5 border-b-2 px-3 py-2.5 font-semibold transition-colors ${
+                tab === 'custom'
+                  ? 'border-eorzea-gold text-eorzea-goldBright'
+                  : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              我的自訂音色包
+              <span className="tabular-nums opacity-75">({storage.customBanks.length})</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={catalogLoading}
+            onClick={() => void refreshData()}
+            className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-ivory"
+          >
+            <RefreshCw className={`h-3 w-3 ${catalogLoading ? 'animate-spin' : ''}`} />
+            重新整理
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {tab === 'catalog' ? (
+            <div className="space-y-6">
+              {/* Core Pack */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-xs font-bold tracking-wide text-eorzea-goldBright">
+                      精選高品質音色庫（開箱即用）
+                    </h3>
+                    <p className="text-[11px] text-eorzea-muted">
+                      平衡音質與載入速度，涵蓋古典管弦、均衡全能、錄音室與日系動漫風格；首次切換後將快取於瀏覽器
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {groupedCatalog.core.map(renderCatalogCard)}
+                </div>
+              </section>
+
+              {/* Flagship Pack */}
+              <section className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold tracking-wide text-eorzea-aether">
+                      旗艦發燒級音色庫（140–236 MB 超大容量）
+                    </h3>
+                    <p className="text-[11px] text-eorzea-muted">
+                      {catalog?.onDemandEnabled !== false
+                        ? '首次點選將由伺服器於背景下載並保存，之後全體玩家皆可直接快速取得；建議於高速網路與桌面瀏覽器使用'
+                        : '伺服器目前關閉按需下載；需由管理員預先以 SOUNDFONT_PACK=full 預載或手動放置檔案'}
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {groupedCatalog.flagship.map(renderCatalogCard)}
+                </div>
+              </section>
+
+              {/* Server Local Extra Banks */}
+              {groupedCatalog.local.length > 0 && (
+                <section className="space-y-2.5">
+                  <div>
+                    <h3 className="text-xs font-bold tracking-wide text-eorzea-ivory">
+                      伺服器本地額外音色
+                    </h3>
+                    <p className="text-[11px] text-eorzea-muted">
+                      自動偵測自伺服器 soundfonts 目錄的自訂 .sf2 / .sf3 音色檔
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {groupedCatalog.local.map(renderCatalogCard)}
+                  </div>
+                </section>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Upload Dropzone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed p-6 text-center transition-colors ${
+                  dragOver
+                    ? 'border-eorzea-gold bg-eorzea-gold/10'
+                    : 'border-eorzea-border bg-eorzea-bg/50 hover:border-eorzea-goldDim'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".sf2,.sf3"
+                  multiple
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+                {uploading ? (
+                  <Loader2 className="h-7 w-7 animate-spin text-eorzea-goldBright" />
+                ) : (
+                  <Upload className="h-7 w-7 text-eorzea-gold" />
+                )}
+                <p className="mt-2 text-sm font-semibold text-eorzea-ivory">
+                  {uploading ? '正在匯入並驗證 SoundFont...' : '點擊或拖放 .sf2 / .sf3 音色檔至此處'}
+                </p>
+                <p className="mt-1 text-[11px] text-eorzea-muted">
+                  支援一次匯入並保存多套自訂音色包（僅儲存在您的本機瀏覽器 IndexedDB，不會上傳至伺服器）
+                </p>
+              </div>
+
+              {/* Custom Banks List */}
+              {storage.customBanks.length === 0 ? (
+                <div className="rounded-lg border border-eorzea-border/60 bg-eorzea-bg/30 p-6 text-center text-xs text-eorzea-muted">
+                  尚未匯入任何自訂 SoundFont。您可以匯入自己的鋼琴、交響樂或遊戲音色庫（支援 .sf2 與 .sf3）。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {storage.customBanks.map((bank) => {
+                    const isActive = sfInfo.status === 'sf2' && sfInfo.activeId === bank.id;
+                    const isLoadingThis = sfInfo.status === 'loading' && sfInfo.activeId === bank.id;
+                    return (
+                      <div
+                        key={bank.id}
+                        className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 ${
+                          isActive
+                            ? 'border-eorzea-gold bg-eorzea-gold/10'
+                            : 'border-eorzea-border bg-eorzea-bg/60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <FileAudio className="h-4 w-4 shrink-0 text-eorzea-gold" />
+                            <span className="truncate text-sm font-medium text-eorzea-ivory">
+                              {bank.name}
+                            </span>
+                            {isActive && (
+                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                使用中
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-eorzea-muted tabular-nums">
+                            {formatSoundFontSize(bank.size)} · 匯入於{' '}
+                            {new Date(bank.updatedAt).toLocaleDateString()}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isActive || isLoadingThis}
+                            onClick={() => void handleSelectCustom(bank.id)}
+                            className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors ${
+                              isActive
+                                ? 'cursor-default border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                            }`}
+                          >
+                            {isLoadingThis ? '套用中...' : isActive ? '使用中' : '套用'}
+                          </button>
+                          <button
+                            type="button"
+                            title="刪除此自訂音色包"
+                            onClick={() => void handleDeleteCustom(bank.id)}
+                            className="rounded border border-eorzea-border/70 p-1.5 text-eorzea-muted hover:border-red-500/50 hover:text-red-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer: Cache Stats & Quick Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-eorzea-border bg-eorzea-bg/70 px-5 py-2.5 text-[11px]">
+          <div className="flex items-center gap-2 text-eorzea-muted tabular-nums">
+            <Database className="h-3.5 w-3.5 text-eorzea-gold" />
+            <span>
+              本機瀏覽器快取：{formatSoundFontSize(storage.catalogCacheBytes)}（{storage.cachedCatalog.length} 套）
+              {storage.customBanks.length > 0 &&
+                ` · 自訂音色：${formatSoundFontSize(storage.customBanksBytes)}（${storage.customBanks.length} 套）`}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {storage.cachedCatalog.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleClearAllCache()}
+                className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors hover:border-red-500/50 hover:text-red-300"
+              >
+                <Trash2 className="h-3 w-3" />
+                清除音色快取
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleResetDefault()}
+              className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors hover:border-eorzea-gold hover:text-eorzea-ivory"
+            >
+              <RotateCcw className="h-3 w-3" />
+              還原預設音色
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # 可選 lite (~44MB)、core (~125MB，預設)、full (~650MB 含旗艦大檔)
+        SOUNDFONT_PACK: "${SOUNDFONT_PACK:-core}"
     container_name: muse-sync
     restart: unless-stopped
     ports:
@@ -11,11 +14,13 @@ services:
       SERVER_PORT: "3000"
       MAX_ROOMS: "${MAX_ROOMS:-100}"
       DEFAULT_MAX_PLAYERS: "${DEFAULT_MAX_PLAYERS:-8}"
+      # 開放旗艦超大 SoundFont (Arachno / SGM-V2.01 / FluidR3 HQ) 由伺服器按需下載快取
+      SOUNDFONT_ON_DEMAND: "${SOUNDFONT_ON_DEMAND:-true}"
       # 內建 Audiveris PDF OMR 設定（建議容器配額 >= 1.5GB RAM）
       OMR_ENABLED: "${OMR_ENABLED:-true}"
       OMR_TIMEOUT_MS: "${OMR_TIMEOUT_MS:-180000}"
       OMR_MAX_PAGES: "${OMR_MAX_PAGES:-20}"
       OMR_CONCURRENCY: "${OMR_CONCURRENCY:-1}"
     volumes:
-      # 可將客製 default.sf2 放入本機 ./soundfonts 目錄覆蓋預設音色包
+      # 放入 ./soundfonts 目錄的任何 .sf2 / .sf3 皆會自動偵測並出現在前端音色庫清單中
       - ./soundfonts:/app/server/public/soundfonts

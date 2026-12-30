@@ -5,7 +5,7 @@
 ## 核心功能
 
 - **完整 28 種 FFXIV 演奏樂器**（繁中／英文雙語）：彈撥與鍵盤（4）、木管（5）、打擊樂（5）、銅管（5）、弓弦（4）、電吉他（5，含 Power Chords 自動五和弦展開）。
-- **SoundFont2 (`.sf2`) 發聲引擎與備援合成器**：由 `spessasynth_lib` AudioWorklet 驅動伺服器本地託管的開源 `TimGM6mb.sf2`；支援使用者匯入客製 `.sf2` / `.sf3` 音色包（儲存於瀏覽器 IndexedDB），並內建 Web Audio 備援合成器。
+- **多套高品質 SoundFont2/3 (`.sf2` / `.sf3`) 發聲引擎、空間殘響與備援合成器**：由 `spessasynth_lib` AudioWorklet 原生驅動，預設預載 5 套精選高品質音色庫（預設為 **MuseScore General `.sf3`**，另含 **GeneralUser GS v2.0**、**FluidR3 GM**、**ChoriumRevA**、**TimGM6mb**），並支援伺服器按需下載快取 **Arachno 1.0 (148MB)**、**SGM-V2.01 (236MB)**、**FluidR3 無壓縮立體聲 (142MB)** 等旗艦音色；內建瀏覽器 IndexedDB 多音色快取、多組自訂 `.sf2`/`.sf3` 匯入管理、本地私密樂器試聽、空間殘響 (Reverb) 強度調整與 Web Audio 備援合成器。
 - **多元演奏輸入與可開關力度支援**：
   - **Web MIDI API**：裝置選擇、熱插拔偵測、頻道篩選、延音踏板 (CC64)、滑音輪 (Pitch Bend)、**可開關動態力度感應**（支援輕柔／線性／沉穩曲線，關閉時可自訂固定力度值 1–127）。
   - **FFXIV 原版 3 八度限制開關 (C3–C6)**：預設開放完整 88 鍵 MIDI 音域，可一鍵切換為 FFXIV 原版音域。
@@ -32,8 +32,10 @@
 # 1. 安裝套件
 npm install
 
-# 2. 下載預設開源 SoundFont (TimGM6mb.sf2) 至 server/public/soundfonts/default.sf2
+# 2. 下載精選高品質 SoundFont 套件（預設 core 5 件組 ~125MB，可選 :lite 或 :full）
 npm run setup:soundfont
+# 若想一併預載旗艦大檔 (Arachno / SGM-V2.01 / FluidR3 HQ)：
+# npm run setup:soundfont:full
 
 # 3. 開發模式（同時啟動後端 3000 與前端 5173）
 npm run dev
@@ -55,7 +57,8 @@ docker compose up -d --build
 
 - Docker 映像基於 `node:22-bookworm-slim`，直接內建 OpenJDK 21 與 **Audiveris** CLI，開箱即支援 `.pdf` 樂譜光學辨識（建議容器記憶體 ≥ 1.5GB）。
 - 可透過環境變數調整 `OMR_ENABLED`、`OMR_TIMEOUT_MS`、`OMR_MAX_PAGES`、`OMR_CONCURRENCY`。
-- 若想替換伺服器預設音色包，將你的 `.sf2` 命名為 `default.sf2` 放入 `./soundfonts/` 掛載目錄即可。
+- 可透過建置參數 `SOUNDFONT_PACK`（`lite` / `core` / `full`）與執行環境變數 `SOUNDFONT_ON_DEMAND`（`true` / `false`）控制預載與按需下載策略。
+- 放入 `./soundfonts/` 掛載目錄的任何 `.sf2` / `.sf3` 檔案會自動偵測並出現在音色庫清單中（若放入 `default.sf2` 亦可相容覆蓋）。
 
 > **本機開發 PDF OMR 提示**：本機執行 `npm run dev` 時，若系統已安裝 Audiveris，可設定 `AUDIVERIS_CMD=/path/to/Audiveris` 啟用 PDF 辨識；未安裝時 `.mid` / `.midi` / `.musicxml` / `.mxl` 仍可 100% 正常使用。
 
@@ -73,7 +76,9 @@ docker compose up -d --build
    - `AUTO_UPDATE`：設為 `1` 可在每次開服自動更新並重建
    - `MAX_ROOMS`：最大房間數（預設 `100`）
    - `DEFAULT_MAX_PLAYERS`：房間預設人數上限（預設 `8`）
-   - `SOUNDFONT_URL`：（選填）自訂預設 `.sf2` 下載連結
+   - `SOUNDFONT_PACK`：預載套件層級（`core` / `lite` / `full`，預設 `core`）
+   - `SOUNDFONT_ON_DEMAND`：是否允許旗艦大檔由伺服器按需下載快取（預設 `true`）
+   - `SOUNDFONT_URL`：（選填）自訂預設 `.sf2` / `.sf3` 下載連結
 4. 啟動伺服器後，程式會自動監聽面板分配的 `SERVER_PORT`，在日誌出現 `Muse-Sync server listening` 即完成開服。
 
 ---

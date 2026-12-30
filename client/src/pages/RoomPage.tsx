@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_VELOCITY_CONFIG,
   applyRangeLimit,
@@ -20,18 +20,18 @@ import {
 import {
   Check,
   CheckSquare,
+  ChevronDown,
   Circle,
   Copy,
   FileAudio,
   FileMusic,
+  Loader2,
   LogOut,
   MessageSquare,
   Play,
-  RotateCcw,
   Sparkles,
   Square,
   Timer,
-  Upload,
   Users,
   Volume2,
   Wifi,
@@ -42,6 +42,7 @@ import { ChatPanel } from '../components/ChatPanel.js';
 import { InputControls } from '../components/InputControls.js';
 import { InstrumentPicker } from '../components/InstrumentPicker.js';
 import { MemberMixer } from '../components/MemberMixer.js';
+import { SoundFontModal } from '../components/SoundFontModal.js';
 import { StageVisualizer, type ActiveNoteVisual } from '../components/StageVisualizer.js';
 import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
 import { ScoreWorkspace } from '../components/score/ScoreWorkspace.js';
@@ -147,7 +148,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const [focusMode, setFocusMode] = useState(false);
   const [full88, setFull88] = useState(false);
   const [keyboardScrollLeft, setKeyboardScrollLeft] = useState(0);
-  const sfInputRef = useRef<HTMLInputElement | null>(null);
+  const [sfModalOpen, setSfModalOpen] = useState(false);
 
   // Room score & follow-along state
   const [scoreState, setScoreState] = useState<RoomScoreState>(() => ({
@@ -763,18 +764,6 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     }
   };
 
-  const handleSf2Import = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      await audioEngine.importCustomSoundFont(file);
-      setAudioUnlocked(true);
-    } catch (err) {
-      alert(err instanceof Error ? err.message : '匯入 SoundFont 失敗');
-    }
-  };
-
   const handleToggleRecording = async () => {
     if (!recording) {
       await audioEngine.startRecording(recordingFormat);
@@ -902,38 +891,32 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             </button>
           )}
 
-          {/* SoundFont status & custom .sf2 upload */}
-          <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-2 py-1">
-            <FileAudio className="h-3.5 w-3.5 text-eorzea-gold" />
-            <span className="max-w-[140px] truncate text-[11px] text-eorzea-ivory" title={sfInfo.name}>
+          {/* SoundFont selector & manager modal trigger */}
+          <button
+            type="button"
+            onClick={() => setSfModalOpen(true)}
+            title="切換高品質 SoundFont 音色庫、試聽樂器或調整空間殘響"
+            className={`flex items-center gap-1.5 rounded border px-2.5 py-1 transition-colors duration-150 ${
+              sfInfo.status === 'loading'
+                ? 'border-eorzea-aether/60 bg-eorzea-aether/10 text-eorzea-aether'
+                : 'border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold'
+            }`}
+          >
+            {sfInfo.status === 'loading' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-eorzea-aether" />
+            ) : (
+              <FileAudio className="h-3.5 w-3.5 shrink-0 text-eorzea-gold" />
+            )}
+            <span className="max-w-[165px] truncate text-[11px] font-medium" title={sfInfo.name}>
               {sfInfo.name}
             </span>
-            <input
-              ref={sfInputRef}
-              type="file"
-              accept=".sf2,.sf3"
-              onChange={(e) => void handleSf2Import(e)}
-              className="hidden"
-            />
-            <button
-              type="button"
-              title="匯入自訂 .sf2 / .sf3 音色包"
-              onClick={() => sfInputRef.current?.click()}
-              className="ml-1 rounded p-0.5 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-goldBright"
-            >
-              <Upload className="h-3.5 w-3.5" />
-            </button>
-            {sfInfo.isCustom && (
-              <button
-                type="button"
-                title="還原預設 SoundFont"
-                onClick={() => void audioEngine.resetToDefaultSoundFont()}
-                className="rounded p-0.5 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-ivory"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </button>
+            {sfInfo.status === 'loading' && sfInfo.progress && (
+              <span className="tabular-nums text-[10px] font-semibold">
+                {sfInfo.progress.percent}%
+              </span>
             )}
-          </div>
+            <ChevronDown className="h-3 w-3 shrink-0 text-eorzea-muted" />
+          </button>
 
           {/* Local Ensemble Recording */}
           <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-1.5 py-0.5">
@@ -1309,6 +1292,15 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         disabled={isListener}
         onNoteOn={triggerLocalNoteOn}
         onNoteOff={triggerLocalNoteOff}
+      />
+
+      {/* High-Quality SoundFont Manager Modal */}
+      <SoundFontModal
+        open={sfModalOpen}
+        onClose={() => setSfModalOpen(false)}
+        sfInfo={sfInfo}
+        currentInstrument={instrument}
+        onAudioUnlocked={() => setAudioUnlocked(true)}
       />
     </div>
   );

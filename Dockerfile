@@ -15,7 +15,9 @@ COPY server ./server
 COPY client ./client
 
 ARG SOUNDFONT_URL=""
+ARG SOUNDFONT_PACK="core"
 ENV SOUNDFONT_URL=${SOUNDFONT_URL}
+ENV SOUNDFONT_PACK=${SOUNDFONT_PACK}
 RUN npm run setup:soundfont && npm run build
 
 # Stage 2: Single-container production runtime with built-in Audiveris PDF OMR
@@ -64,6 +66,7 @@ ENV SERVER_PORT=3000
 ENV HOST=0.0.0.0
 ENV MAX_ROOMS=100
 ENV DEFAULT_MAX_PLAYERS=8
+ENV SOUNDFONT_ON_DEMAND=true
 ENV AUDIVERIS_CMD=/opt/audiveris/bin/Audiveris
 ENV OMR_ENABLED=true
 ENV OMR_TIMEOUT_MS=180000

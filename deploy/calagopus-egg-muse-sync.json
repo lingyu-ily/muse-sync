@@ -14,7 +14,7 @@
     "Node.js 24": "ghcr.io/parkervcp/yolks:nodejs_24"
   },
   "file_denylist": [],
-  "startup": "if [[ \"${AUTO_UPDATE}\" == \"1\" ]] && [[ -d .git ]]; then git config --global --add safe.directory /home/container 2>/dev/null || true; git fetch --depth 1 origin \"${GIT_BRANCH}\" && git reset --hard \"origin/${GIT_BRANCH}\" && npm install && npm run setup:soundfont && npm run build; fi; if [[ ! -f server/public/soundfonts/default.sf2 ]]; then npm run setup:soundfont; fi; node server/dist/index.js",
+  "startup": "if [[ \"${AUTO_UPDATE}\" == \"1\" ]] && [[ -d .git ]]; then git config --global --add safe.directory /home/container 2>/dev/null || true; git fetch --depth 1 origin \"${GIT_BRANCH}\" && git reset --hard \"origin/${GIT_BRANCH}\" && npm install && SOUNDFONT_PACK=\"${SOUNDFONT_PACK:-core}\" SOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont && npm run build; fi; if ! ls server/public/soundfonts/*.sf2 server/public/soundfonts/*.sf3 >/dev/null 2>&1; then SOUNDFONT_PACK=\"${SOUNDFONT_PACK:-core}\" SOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont; fi; node server/dist/index.js",
   "config": {
     "files": "{}",
     "startup": "{\r\n    \"done\": \"Muse-Sync server listening\"\r\n}",
@@ -23,7 +23,7 @@
   },
   "scripts": {
     "installation": {
-      "script": "#!/bin/ash\nset -e\n\napk add --no-cache git curl ca-certificates\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO_URL=\"${GIT_REPO}\"\nBRANCH=\"${GIT_BRANCH:-main}\"\n\nif [ -z \"${REPO_URL}\" ]; then\n  echo \"[Muse-Sync] 錯誤：請先設定 GIT_REPO 變數\"\n  exit 1\nfi\n\ngit config --global --add safe.directory /mnt/server\ngit config --global init.defaultBranch \"${BRANCH}\"\n\nif [ ! -d .git ]; then\n  echo \"[Muse-Sync] 初始化目錄並連線倉庫 ${REPO_URL} (${BRANCH})...\"\n  git init\nfi\n\nif git remote get-url origin >/dev/null 2>&1; then\n  git remote set-url origin \"${REPO_URL}\"\nelse\n  git remote add origin \"${REPO_URL}\"\nfi\n\necho \"[Muse-Sync] 拉取程式碼 (${BRANCH})...\"\ngit fetch --depth 1 origin \"${BRANCH}\"\ngit checkout -f -B \"${BRANCH}\" \"origin/${BRANCH}\"\n\necho \"[Muse-Sync] 安裝相依套件...\"\nnpm install\n\necho \"[Muse-Sync] 下載預設 GM SoundFont (TimGM6mb.sf2)...\"\nSOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont\n\necho \"[Muse-Sync] 建置前端與後端...\"\nnpm run build\n\necho \"[Muse-Sync] 安裝完成！\"\n",
+      "script": "#!/bin/ash\nset -e\n\napk add --no-cache git curl ca-certificates\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO_URL=\"${GIT_REPO}\"\nBRANCH=\"${GIT_BRANCH:-main}\"\n\nif [ -z \"${REPO_URL}\" ]; then\n  echo \"[Muse-Sync] 錯誤：請先設定 GIT_REPO 變數\"\n  exit 1\nfi\n\ngit config --global --add safe.directory /mnt/server\ngit config --global init.defaultBranch \"${BRANCH}\"\n\nif [ ! -d .git ]; then\n  echo \"[Muse-Sync] 初始化目錄並連線倉庫 ${REPO_URL} (${BRANCH})...\"\n  git init\nfi\n\nif git remote get-url origin >/dev/null 2>&1; then\n  git remote set-url origin \"${REPO_URL}\"\nelse\n  git remote add origin \"${REPO_URL}\"\nfi\n\necho \"[Muse-Sync] 拉取程式碼 (${BRANCH})...\"\ngit fetch --depth 1 origin \"${BRANCH}\"\ngit checkout -f -B \"${BRANCH}\" \"origin/${BRANCH}\"\n\necho \"[Muse-Sync] 安裝相依套件...\"\nnpm install\n\necho \"[Muse-Sync] 下載高品質 GM SoundFont 套件 (${SOUNDFONT_PACK:-core})...\"\nSOUNDFONT_PACK=\"${SOUNDFONT_PACK:-core}\" SOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont\n\necho \"[Muse-Sync] 建置前端與後端...\"\nnpm run build\n\necho \"[Muse-Sync] 安裝完成！\"\n",
       "container": "node:22-alpine",
       "entrypoint": "ash"
     }
@@ -80,8 +80,28 @@
       "field_type": "text"
     },
     {
+      "name": "SoundFont Pack Profile",
+      "description": "預載 SoundFont 套件層級：core（預設 5 套高品質 ~125MB）、lite（MuseScore General + TimGM6mb ~44MB）、full（含旗艦超大檔 ~650MB）。",
+      "env_variable": "SOUNDFONT_PACK",
+      "default_value": "core",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|in:lite,core,full",
+      "field_type": "text"
+    },
+    {
+      "name": "Allow On-Demand Flagship SoundFont Download",
+      "description": "是否允許玩家點擊旗艦大檔（Arachno / SGM-V2.01 / FluidR3 HQ）時由伺服器按需下載快取（true / false）。",
+      "env_variable": "SOUNDFONT_ON_DEMAND",
+      "default_value": "true",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|in:true,false",
+      "field_type": "text"
+    },
+    {
       "name": "Custom Default SoundFont URL",
-      "description": "（選填）自訂預設 .sf2 音色包下載連結；留空則自動下載開源 TimGM6mb.sf2。",
+      "description": "（選填）自訂預設 .sf2 / .sf3 音色包下載連結；留空則使用 MuseScore General (SF3) 作為預設。",
       "env_variable": "SOUNDFONT_URL",
       "default_value": "",
       "user_viewable": true,

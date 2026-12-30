@@ -11,6 +11,7 @@ import { RoomManager } from './roomManager.js';
 import { parseMidiBuffer } from './score/midiParser.js';
 import { parseMusicXmlBuffer } from './score/musicXmlParser.js';
 import { omrService } from './score/omrService.js';
+import { SoundFontManager } from './soundfontManager.js';
 import { attachWebSocketHandler } from './wsHandler.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,12 @@ const DEFAULT_MAX_PLAYERS = Number(process.env.DEFAULT_MAX_PLAYERS || 8);
 
 const soundfontsDir = path.resolve(__dirname, '../public/soundfonts');
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
+const SOUNDFONT_ON_DEMAND = (process.env.SOUNDFONT_ON_DEMAND ?? 'true').toLowerCase() !== 'false';
+
+const soundFontManager = new SoundFontManager({
+  soundfontsDir,
+  onDemandEnabled: SOUNDFONT_ON_DEMAND,
+});
 
 const app = express();
 app.use(express.json({ limit: '64kb' }));
@@ -41,15 +48,46 @@ roomManager.startCleanupLoop();
 
 app.get('/api/health', (_req, res) => {
   const stats = roomManager.getStats();
-  const hasDefaultSoundfont = fs.existsSync(path.join(soundfontsDir, 'default.sf2'));
+  const soundfonts = soundFontManager.getHealthSummary();
+  const hasDefaultSoundfont = soundfonts.readyCount > 0;
   res.json({
     status: 'ok',
     name: 'Muse-Sync',
     uptimeSec: Math.round(process.uptime()),
     hasDefaultSoundfont,
+    soundfonts,
     omr: omrService.getStatus(),
     ...stats,
   });
+});
+
+// ---------- SoundFont Catalog & On-Demand Download ----------
+
+app.get('/api/soundfonts', (_req, res) => {
+  res.json(soundFontManager.getCatalog());
+});
+
+app.post('/api/soundfonts/:id/download', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const result = soundFontManager.ensureDownload(id);
+  if (!result.ok) {
+    res.status(result.statusCode).json({ code: result.code, message: result.message });
+    return;
+  }
+  res.status(result.status === 'ready' ? 200 : 202).json({
+    status: result.status,
+    item: result.item,
+  });
+});
+
+app.get('/api/soundfonts/:id/status', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const item = soundFontManager.getItemStatus(id);
+  if (!item) {
+    res.status(404).json({ code: 'NOT_FOUND', message: '找不到指定的 SoundFont 項目' });
+    return;
+  }
+  res.json({ item });
 });
 
 app.get('/api/rooms', (_req, res) => {
@@ -289,10 +327,11 @@ app.get('/api/rooms/:code/scores/:scoreId', (req, res) => {
 app.use(
   '/soundfonts',
   express.static(soundfontsDir, {
-    maxAge: '7d',
+    maxAge: '30d',
     setHeaders: (res, filePath) => {
       if (filePath.endsWith('.sf2') || filePath.endsWith('.sf3')) {
         res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Accept-Ranges', 'bytes');
       }
     },
   })
