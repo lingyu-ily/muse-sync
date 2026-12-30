@@ -44,6 +44,13 @@ import {
   X,
 } from 'lucide-react';
 import { audioEngine, type MemberMixerState, type SoundFontInfo } from '../audio/audioEngine.js';
+import {
+  loadChatSoundConfig,
+  saveChatSoundConfig,
+  shouldPlayChatSound,
+  type ChatSoundConfig,
+  type ChatSoundPresetId,
+} from '../audio/chatNotificationSound.js';
 import { triggerDownload, type RecordingFormat } from '../audio/recorder.js';
 import { ChatPanel } from '../components/ChatPanel.js';
 import { InputControls } from '../components/InputControls.js';
@@ -159,6 +166,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   // UI helpers
   const [copiedLink, setCopiedLink] = useState(false);
   const [rightTab, setRightTab] = useState<'chat' | 'mixer'>('chat');
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [chatSoundConfig, setChatSoundConfig] = useState<ChatSoundConfig>(() =>
+    loadChatSoundConfig()
+  );
   const [centerTab, setCenterTab] = useState<'stage' | 'score'>('stage');
   const [focusMode, setFocusMode] = useState(false);
   const [full88, setFull88] = useState(false);
@@ -190,6 +201,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const keyboardLayoutRef = useRef(keyboardLayout);
   const baseOctaveRef = useRef(baseOctave);
   const transposeRef = useRef(transpose);
+  const rightTabRef = useRef(rightTab);
+  const chatSoundConfigRef = useRef(chatSoundConfig);
   const heldKeyToNoteRef = useRef<Map<string, number>>(new Map());
   const activeNotesByMemberRef = useRef<Map<string, Set<number>>>(new Map());
   const isHostRef = useRef(false);
@@ -215,6 +228,20 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   keyboardLayoutRef.current = keyboardLayout;
   baseOctaveRef.current = baseOctave;
   transposeRef.current = transpose;
+  rightTabRef.current = rightTab;
+  chatSoundConfigRef.current = chatSoundConfig;
+
+  // Persist chat notification sound preferences
+  useEffect(() => {
+    saveChatSoundConfig(chatSoundConfig);
+  }, [chatSoundConfig]);
+
+  // Clear unread chat badge when viewing the chat tab
+  useEffect(() => {
+    if (rightTab === 'chat') {
+      setUnreadChatCount(0);
+    }
+  }, [rightTab]);
 
   // Persist user prefs
   useEffect(() => {
@@ -629,6 +656,19 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         }
         case 'chat:message': {
           setMessages((prev) => [...prev.slice(-149), msg.message]);
+          if (
+            rightTabRef.current !== 'chat' &&
+            msg.message.kind !== 'system' &&
+            msg.message.senderId !== selfIdRef.current
+          ) {
+            setUnreadChatCount((c) => Math.min(99, c + 1));
+          }
+          if (shouldPlayChatSound(msg.message, selfIdRef.current, chatSoundConfigRef.current)) {
+            void audioEngine.playChatNotification(
+              chatSoundConfigRef.current.preset,
+              chatSoundConfigRef.current.volume
+            );
+          }
           break;
         }
         case 'ensemble:ready_check': {
@@ -1030,6 +1070,20 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
       },
     }));
   };
+
+  const handleChangeChatSoundConfig = useCallback((patch: Partial<ChatSoundConfig>) => {
+    setChatSoundConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handlePreviewChatSound = useCallback(
+    (preset?: ChatSoundPresetId, volume?: number) => {
+      const cfg = chatSoundConfigRef.current;
+      void audioEngine.playChatNotification(preset ?? cfg.preset, volume ?? cfg.volume, {
+        isPreview: true,
+      });
+    },
+    []
+  );
 
   const handlePanic = () => {
     audioEngine.allNotesOff();
@@ -1669,6 +1723,11 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             >
               <MessageSquare className="h-3.5 w-3.5" />
               合奏聊天室
+              {unreadChatCount > 0 && rightTab !== 'chat' && (
+                <span className="rounded-full bg-eorzea-gold px-1.5 text-[10px] font-bold tabular-nums leading-4 text-eorzea-bg">
+                  {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1687,6 +1746,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           {rightTab === 'chat' ? (
             <ChatPanel
               messages={messages}
+              soundConfig={chatSoundConfig}
+              onChangeSoundConfig={handleChangeChatSoundConfig}
+              onPreviewSound={handlePreviewChatSound}
               onSend={(text, kind) => wsRef.current?.send({ type: 'chat:send', text, kind })}
             />
           ) : (

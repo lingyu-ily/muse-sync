@@ -13,6 +13,7 @@ import {
 } from '@muse-sync/shared';
 import { WorkletSynthesizer } from 'spessasynth_lib';
 import type { MIDIController } from 'spessasynth_core';
+import { synthesizeChatSound, type ChatSoundPresetId } from './chatNotificationSound.js';
 import { FallbackSynth } from './fallbackSynth.js';
 import { EnsembleRecorder, type RecordingFormat } from './recorder.js';
 import {
@@ -189,6 +190,7 @@ export class MuseAudioEngine {
   private activeAbortController: AbortController | null = null;
   private contextPromise: Promise<void> | null = null;
   private initialLoadPromise: Promise<void> | null = null;
+  private lastChatNotifyAt = 0;
 
   onStatusChange(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
@@ -1289,6 +1291,34 @@ export class MuseAudioEngine {
     env.connect(this.ctx.destination);
     osc.start(now);
     osc.stop(now + 0.06);
+  }
+
+  /**
+   * Plays a chat notification chime directly to speakers (excluded from master recording).
+   * Uses ensureContextReady() so it does NOT trigger heavy SoundFont downloads.
+   */
+  async playChatNotification(
+    preset: ChatSoundPresetId,
+    volume: number,
+    options?: { isPreview?: boolean }
+  ): Promise<void> {
+    if (volume <= 0.001) return;
+
+    const nowMs = performance.now();
+    if (!options?.isPreview && nowMs - this.lastChatNotifyAt < 250) {
+      return;
+    }
+
+    await this.ensureContextReady();
+    if (!this.ctx || this.ctx.state !== 'running') {
+      // Do not queue stale notifications if browser autoplay policy still suspends AudioContext
+      return;
+    }
+
+    if (!options?.isPreview) {
+      this.lastChatNotifyAt = nowMs;
+    }
+    synthesizeChatSound(this.ctx, preset, volume);
   }
 
   /**
