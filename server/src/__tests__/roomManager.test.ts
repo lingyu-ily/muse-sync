@@ -139,4 +139,148 @@ describe('RoomManager', () => {
     expect(res).not.toBeNull();
     expect(res?.allReady).toBe(true);
   });
+
+  it('tracks host SoundFont & reverb, enforces host permissions, and supports one-shot force push', () => {
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '音色同步測試室' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+
+    const hostJoin = rm.joinRoom('h1', { code, nickname: '房主團長' });
+    const memberJoin = rm.joinRoom('m1', { code, nickname: '隊員小明' });
+    expect(hostJoin.ok && memberJoin.ok).toBe(true);
+
+    // Non-host cannot report, force-sync, or lock
+    expect(
+      rm.reportHostSoundFont(code, 'm1', {
+        soundfontId: 'chorium-reva',
+        soundfontName: 'ChoriumRevA',
+        source: 'catalog',
+        reverbLevel: 1.2,
+      }).ok
+    ).toBe(false);
+    expect(rm.triggerForceSoundFontSync(code, 'm1').ok).toBe(false);
+    expect(rm.setForceSoundFontLock(code, 'm1', true).ok).toBe(false);
+
+    // Host reports active server SoundFont + reverb
+    const reported = rm.reportHostSoundFont(code, 'h1', {
+      soundfontId: 'chorium-reva',
+      soundfontName: 'ChoriumRevA',
+      source: 'catalog',
+      reverbLevel: 1.6,
+    });
+    expect(reported.ok).toBe(true);
+    if (!reported.ok) return;
+    expect(reported.changed).toBe(true);
+    expect(reported.shouldForcePush).toBe(false);
+    expect(reported.soundfont.soundfontId).toBe('chorium-reva');
+    expect(reported.soundfont.reverbLevel).toBe(1.6);
+
+    // New joiner receives host SoundFont state in RoomFullState
+    const lateJoin = rm.joinRoom('m2', { code, nickname: '新進隊員' });
+    expect(lateJoin.ok).toBe(true);
+    if (lateJoin.ok) {
+      expect(lateJoin.state.soundfont.soundfontId).toBe('chorium-reva');
+      expect(lateJoin.state.soundfont.reverbLevel).toBe(1.6);
+      expect(lateJoin.state.soundfont.forceSyncLocked).toBe(false);
+    }
+
+    // Host triggers one-shot force push
+    const pushed = rm.triggerForceSoundFontSync(code, 'h1');
+    expect(pushed.ok).toBe(true);
+    if (pushed.ok) {
+      expect(pushed.soundfont.forceSyncSeq).toBe(1);
+      expect(pushed.systemMessage.text).toContain('ChoriumRevA');
+      expect(pushed.systemMessage.text).toContain('160%');
+    }
+
+    // Host switching to local custom bank cannot force-sync
+    rm.reportHostSoundFont(code, 'h1', {
+      soundfontId: 'custom-123',
+      soundfontName: '我的私藏鋼琴.sf2',
+      source: 'user-custom',
+      reverbLevel: 1.0,
+    });
+    const customPush = rm.triggerForceSoundFontSync(code, 'h1');
+    expect(customPush.ok).toBe(false);
+  });
+
+  it('supports force-follow lock mode, glitch-free reverb updates, custom-bank auto-unlock, and host transfer reset', () => {
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '強制跟隨測試室' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+
+    rm.joinRoom('h1', { code, nickname: '原房主' });
+    rm.joinRoom('m1', { code, nickname: '新房主候選' });
+
+    // Enable force-follow lock with snapshot
+    const locked = rm.setForceSoundFontLock(code, 'h1', true, {
+      soundfontId: 'generaluser-gs',
+      soundfontName: 'GeneralUser GS v2.0',
+      source: 'catalog',
+      reverbLevel: 0.8,
+    });
+    expect(locked.ok).toBe(true);
+    if (!locked.ok) return;
+    expect(locked.soundfont.forceSyncLocked).toBe(true);
+    expect(locked.shouldForcePush).toBe(true);
+    expect(locked.systemMessage?.text).toContain('強制跟隨房主音色');
+
+    // Reverb-only update pushes to members without spamming system chat
+    const reverbUpdate = rm.reportHostSoundFont(code, 'h1', {
+      soundfontId: 'generaluser-gs',
+      soundfontName: 'GeneralUser GS v2.0',
+      source: 'catalog',
+      reverbLevel: 1.4,
+    });
+    expect(reverbUpdate.ok).toBe(true);
+    if (reverbUpdate.ok) {
+      expect(reverbUpdate.shouldForcePush).toBe(true);
+      expect(reverbUpdate.systemMessage).toBeUndefined();
+      expect(reverbUpdate.soundfont.reverbLevel).toBe(1.4);
+    }
+
+    // Switching SoundFont while locked pushes AND posts system chat
+    const sfSwitch = rm.reportHostSoundFont(code, 'h1', {
+      soundfontId: 'fluidr3-gm',
+      soundfontName: 'FluidR3 GM (SF3)',
+      source: 'catalog',
+      reverbLevel: 1.4,
+    });
+    expect(sfSwitch.ok).toBe(true);
+    if (sfSwitch.ok) {
+      expect(sfSwitch.shouldForcePush).toBe(true);
+      expect(sfSwitch.systemMessage?.text).toContain('FluidR3 GM (SF3)');
+    }
+
+    // Switching to local custom bank auto-unlocks force-follow mode
+    const customSwitch = rm.reportHostSoundFont(code, 'h1', {
+      soundfontId: 'custom-999',
+      soundfontName: 'LocalPiano.sf2',
+      source: 'user-custom',
+      reverbLevel: 1.0,
+    });
+    expect(customSwitch.ok).toBe(true);
+    if (customSwitch.ok) {
+      expect(customSwitch.soundfont.forceSyncLocked).toBe(false);
+      expect(customSwitch.shouldForcePush).toBe(false);
+      expect(customSwitch.systemMessage?.text).toContain('自動解除');
+    }
+
+    // Re-lock and then transfer host -> lock resets cleanly
+    rm.setForceSoundFontLock(code, 'h1', true, {
+      soundfontId: 'musescore-general',
+      soundfontName: 'MuseScore General',
+      source: 'catalog',
+      reverbLevel: 1.0,
+    });
+    const transferred = rm.transferHost(code, 'h1', 'm1');
+    expect(transferred.ok).toBe(true);
+    if (transferred.ok) {
+      expect(transferred.soundfont.forceSyncLocked).toBe(false);
+      expect(transferred.soundfont.soundfontId).toBeNull();
+      expect(transferred.soundfont.hostName).toBe('新房主候選');
+    }
+  });
 });

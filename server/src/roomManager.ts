@@ -19,6 +19,8 @@ import {
   type RoomScorePlaybackState,
   type RoomScoreState,
   type RoomSettings,
+  type RoomSoundFontSource,
+  type RoomSoundFontState,
   type RoomSummary,
   type ScoreTransportCommand,
 } from '@muse-sync/shared';
@@ -73,6 +75,7 @@ interface InternalRoom {
   scoreData: Map<string, ParsedScore>;
   scorePlayback: RoomScorePlaybackState;
   scoreTrackAssignments: Map<string, string[]>;
+  soundfont: RoomSoundFontState;
   createdAt: number;
   emptySince: number | null;
   nextColorIndex: number;
@@ -105,6 +108,47 @@ function sanitizeNickname(raw: string): string {
 function sanitizeRoomName(raw: string): string {
   const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 40);
   return trimmed.length > 0 ? trimmed : '艾奧傑亞合奏室';
+}
+
+function createDefaultRoomSoundFontState(hostName = '', forceSyncSeq = 0): RoomSoundFontState {
+  return {
+    soundfontId: null,
+    soundfontName: null,
+    source: null,
+    reverbLevel: 1.0,
+    forceSyncLocked: false,
+    forceSyncSeq,
+    updatedAt: Date.now(),
+    hostName,
+  };
+}
+
+function clampReverbLevel(raw: unknown, fallback: number): number {
+  const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  return Math.max(0, Math.min(2.0, Math.round(num * 100) / 100));
+}
+
+function sanitizeSoundFontId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 128);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function sanitizeSoundFontName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 80);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function sanitizeSoundFontSource(raw: unknown): RoomSoundFontSource | null {
+  if (raw === 'catalog' || raw === 'server-local' || raw === 'user-custom') return raw;
+  return null;
+}
+
+function isSyncableSoundFontSource(
+  source: RoomSoundFontSource | null
+): source is 'catalog' | 'server-local' {
+  return source === 'catalog' || source === 'server-local';
 }
 
 export class RoomManager {
@@ -226,6 +270,7 @@ export class RoomManager {
       scoreData: new Map(),
       scorePlayback: createDefaultPlaybackState(),
       scoreTrackAssignments: new Map(),
+      soundfont: createDefaultRoomSoundFontState(),
       createdAt: Date.now(),
       emptySince: Date.now(),
       nextColorIndex: 0,
@@ -298,6 +343,9 @@ export class RoomManager {
 
     room.members.set(memberId, member);
     room.emptySince = null;
+    if (isHost) {
+      room.soundfont.hostName = member.nickname;
+    }
 
     const inst = getInstrument(instrument);
     const sysMsg = this.makeSystemMessage(
@@ -319,6 +367,7 @@ export class RoomManager {
   ): {
     member?: MemberState;
     newHost?: MemberState;
+    soundfontState?: RoomSoundFontState;
     systemMessage?: ChatMessage;
     roomEmpty: boolean;
   } {
@@ -338,11 +387,14 @@ export class RoomManager {
     }
 
     let newHost: MemberState | undefined;
+    let soundfontState: RoomSoundFontState | undefined;
     if (member.isHost && room.members.size > 0) {
       const next = room.members.values().next().value;
       if (next) {
         next.isHost = true;
         newHost = next;
+        room.soundfont = createDefaultRoomSoundFontState(next.nickname, room.soundfont.forceSyncSeq);
+        soundfontState = { ...room.soundfont };
       }
     }
 
@@ -351,6 +403,7 @@ export class RoomManager {
       room.metronome.enabled = false;
       room.scorePlayback.isPlaying = false;
       room.scorePlayback.stepReadyMembers = {};
+      room.soundfont = createDefaultRoomSoundFontState();
       if (room.readyCheckTimer) {
         clearTimeout(room.readyCheckTimer);
         room.readyCheckTimer = null;
@@ -369,6 +422,7 @@ export class RoomManager {
     return {
       member,
       newHost,
+      soundfontState,
       systemMessage,
       roomEmpty: room.members.size === 0,
     };
@@ -443,6 +497,9 @@ export class RoomManager {
     if (nextName === member.nickname) return null;
     const prevName = member.nickname;
     member.nickname = nextName;
+    if (member.isHost) {
+      room.soundfont.hostName = nextName;
+    }
     const systemMessage = this.makeSystemMessage(`${prevName} 已更名為 ${nextName}`);
     this.pushChat(room, systemMessage);
     return { member, systemMessage };
@@ -530,7 +587,15 @@ export class RoomManager {
     codeRaw: string,
     actorId: string,
     targetId: string
-  ): { ok: true; oldHost: MemberState; newHost: MemberState; systemMessage: ChatMessage } | { ok: false; message: string } {
+  ):
+    | {
+        ok: true;
+        oldHost: MemberState;
+        newHost: MemberState;
+        soundfont: RoomSoundFontState;
+        systemMessage: ChatMessage;
+      }
+    | { ok: false; message: string } {
     const room = this.rooms.get(codeRaw.trim().toUpperCase());
     const actor = room?.members.get(actorId);
     const target = room?.members.get(targetId);
@@ -540,9 +605,262 @@ export class RoomManager {
 
     actor.isHost = false;
     target.isHost = true;
+    room.soundfont = createDefaultRoomSoundFontState(target.nickname, room.soundfont.forceSyncSeq);
     const systemMessage = this.makeSystemMessage(`${actor.nickname} 將房主權限移交給 ${target.nickname}`);
     this.pushChat(room, systemMessage);
-    return { ok: true, oldHost: actor, newHost: target, systemMessage };
+    return {
+      ok: true,
+      oldHost: actor,
+      newHost: target,
+      soundfont: { ...room.soundfont },
+      systemMessage,
+    };
+  }
+
+  // ---------- Room SoundFont & Reverb Synchronization ----------
+
+  private applySyncableSoundFontSnapshot(
+    room: InternalRoom,
+    hostName: string,
+    snapshot?: {
+      soundfontId?: string;
+      soundfontName?: string;
+      source?: 'catalog' | 'server-local';
+      reverbLevel?: number;
+    }
+  ): void {
+    if (!snapshot) return;
+    const nextId = sanitizeSoundFontId(snapshot.soundfontId);
+    const nextSource = sanitizeSoundFontSource(snapshot.source);
+    if (nextId && isSyncableSoundFontSource(nextSource)) {
+      room.soundfont.soundfontId = nextId;
+      room.soundfont.soundfontName = sanitizeSoundFontName(snapshot.soundfontName) ?? nextId;
+      room.soundfont.source = nextSource;
+    }
+    if (typeof snapshot.reverbLevel === 'number') {
+      room.soundfont.reverbLevel = clampReverbLevel(snapshot.reverbLevel, room.soundfont.reverbLevel);
+    }
+    room.soundfont.hostName = hostName;
+  }
+
+  reportHostSoundFont(
+    codeRaw: string,
+    actorId: string,
+    input: {
+      soundfontId: string | null;
+      soundfontName: string | null;
+      source: RoomSoundFontSource | null;
+      reverbLevel: number;
+    }
+  ):
+    | {
+        ok: true;
+        changed: boolean;
+        soundfont: RoomSoundFontState;
+        shouldForcePush: boolean;
+        triggeredBy: string;
+        systemMessage?: ChatMessage;
+      }
+    | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const actor = room?.members.get(actorId);
+    if (!room || !actor) return { ok: false, message: '房間或成員不存在' };
+    if (!actor.isHost) return { ok: false, message: '僅有房主可以更新房間音色狀態' };
+
+    const rawId = sanitizeSoundFontId(input.soundfontId);
+    const rawSource = sanitizeSoundFontSource(input.source);
+    const nextId = rawId && rawSource ? rawId : null;
+    const nextSource = nextId ? rawSource : null;
+    const nextName = nextId ? (sanitizeSoundFontName(input.soundfontName) ?? nextId) : null;
+    const nextReverb = clampReverbLevel(input.reverbLevel, room.soundfont.reverbLevel);
+
+    const prev = room.soundfont;
+    const sfChanged = prev.soundfontId !== nextId || prev.source !== nextSource;
+    const reverbChanged = Math.abs(prev.reverbLevel - nextReverb) >= 0.01;
+    const metaChanged = prev.soundfontName !== nextName || prev.hostName !== actor.nickname;
+
+    if (!sfChanged && !reverbChanged && !metaChanged) {
+      return {
+        ok: true,
+        changed: false,
+        soundfont: { ...room.soundfont },
+        shouldForcePush: false,
+        triggeredBy: actor.nickname,
+      };
+    }
+
+    room.soundfont.soundfontId = nextId;
+    room.soundfont.soundfontName = nextName;
+    room.soundfont.source = nextSource;
+    room.soundfont.reverbLevel = nextReverb;
+    room.soundfont.hostName = actor.nickname;
+    room.soundfont.updatedAt = Date.now();
+
+    let shouldForcePush = false;
+    let systemMessage: ChatMessage | undefined;
+
+    if (room.soundfont.forceSyncLocked) {
+      if (!nextId || !isSyncableSoundFontSource(nextSource)) {
+        room.soundfont.forceSyncLocked = false;
+        const desc =
+          nextSource === 'user-custom'
+            ? `本機自訂音色「${nextName ?? '自訂音色'}」`
+            : '非伺服器音色';
+        systemMessage = this.makeSystemMessage(
+          `房主切換為${desc}，已自動解除「強制跟隨房主音色」模式（本機自訂音色無法同步至其他成員）`
+        );
+        this.pushChat(room, systemMessage);
+      } else if (sfChanged || reverbChanged) {
+        shouldForcePush = true;
+        if (sfChanged) {
+          systemMessage = this.makeSystemMessage(
+            `房主已切換音色為「${nextName ?? nextId}」（殘響 ${Math.round(nextReverb * 100)}%），全房已自動同步`
+          );
+          this.pushChat(room, systemMessage);
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      changed: true,
+      soundfont: { ...room.soundfont },
+      shouldForcePush,
+      triggeredBy: actor.nickname,
+      systemMessage,
+    };
+  }
+
+  triggerForceSoundFontSync(
+    codeRaw: string,
+    actorId: string,
+    snapshot?: {
+      soundfontId?: string;
+      soundfontName?: string;
+      source?: 'catalog' | 'server-local';
+      reverbLevel?: number;
+    }
+  ):
+    | {
+        ok: true;
+        soundfont: RoomSoundFontState;
+        triggeredBy: string;
+        systemMessage: ChatMessage;
+      }
+    | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const actor = room?.members.get(actorId);
+    if (!room || !actor) return { ok: false, message: '房間或成員不存在' };
+    if (!actor.isHost) return { ok: false, message: '僅有房主可以強制同步全房音色' };
+
+    this.applySyncableSoundFontSnapshot(room, actor.nickname, snapshot);
+
+    if (!room.soundfont.soundfontId || !isSyncableSoundFontSource(room.soundfont.source)) {
+      return {
+        ok: false,
+        message: '目前音色無法同步給全房（僅支援精選、旗艦與伺服器本地音色庫）',
+      };
+    }
+
+    room.soundfont.forceSyncSeq += 1;
+    room.soundfont.updatedAt = Date.now();
+    room.soundfont.hostName = actor.nickname;
+
+    const label = room.soundfont.soundfontName ?? room.soundfont.soundfontId;
+    const reverbPct = Math.round(room.soundfont.reverbLevel * 100);
+    const systemMessage = this.makeSystemMessage(
+      `房主 ${actor.nickname} 強制全房同步音色：「${label}」（殘響 ${reverbPct}%）`
+    );
+    this.pushChat(room, systemMessage);
+
+    return {
+      ok: true,
+      soundfont: { ...room.soundfont },
+      triggeredBy: actor.nickname,
+      systemMessage,
+    };
+  }
+
+  setForceSoundFontLock(
+    codeRaw: string,
+    actorId: string,
+    locked: boolean,
+    snapshot?: {
+      soundfontId?: string;
+      soundfontName?: string;
+      source?: 'catalog' | 'server-local';
+      reverbLevel?: number;
+    }
+  ):
+    | {
+        ok: true;
+        soundfont: RoomSoundFontState;
+        shouldForcePush: boolean;
+        triggeredBy: string;
+        systemMessage?: ChatMessage;
+      }
+    | { ok: false; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const actor = room?.members.get(actorId);
+    if (!room || !actor) return { ok: false, message: '房間或成員不存在' };
+    if (!actor.isHost) return { ok: false, message: '僅有房主可以切換強制跟隨音色模式' };
+
+    if (locked) {
+      this.applySyncableSoundFontSnapshot(room, actor.nickname, snapshot);
+
+      if (!room.soundfont.soundfontId || !isSyncableSoundFontSource(room.soundfont.source)) {
+        return {
+          ok: false,
+          message: '目前音色無法開啟強制跟隨（僅支援精選、旗艦與伺服器本地音色庫）',
+        };
+      }
+
+      room.soundfont.forceSyncLocked = true;
+      room.soundfont.forceSyncSeq += 1;
+      room.soundfont.updatedAt = Date.now();
+      room.soundfont.hostName = actor.nickname;
+
+      const label = room.soundfont.soundfontName ?? room.soundfont.soundfontId;
+      const reverbPct = Math.round(room.soundfont.reverbLevel * 100);
+      const systemMessage = this.makeSystemMessage(
+        `房主 ${actor.nickname} 已開啟「強制跟隨房主音色」模式（${label}，殘響 ${reverbPct}%）`
+      );
+      this.pushChat(room, systemMessage);
+
+      return {
+        ok: true,
+        soundfont: { ...room.soundfont },
+        shouldForcePush: true,
+        triggeredBy: actor.nickname,
+        systemMessage,
+      };
+    }
+
+    if (!room.soundfont.forceSyncLocked) {
+      return {
+        ok: true,
+        soundfont: { ...room.soundfont },
+        shouldForcePush: false,
+        triggeredBy: actor.nickname,
+      };
+    }
+
+    room.soundfont.forceSyncLocked = false;
+    room.soundfont.updatedAt = Date.now();
+    room.soundfont.hostName = actor.nickname;
+
+    const systemMessage = this.makeSystemMessage(
+      `房主 ${actor.nickname} 已關閉「強制跟隨房主音色」模式，成員現可自由切換或一鍵同步`
+    );
+    this.pushChat(room, systemMessage);
+
+    return {
+      ok: true,
+      soundfont: { ...room.soundfont },
+      shouldForcePush: false,
+      triggeredBy: actor.nickname,
+      systemMessage,
+    };
   }
 
   addChatMessage(
@@ -1229,6 +1547,7 @@ export class RoomManager {
         : null,
       chatHistory: [...room.chatHistory],
       score: this.toScoreState(room),
+      soundfont: { ...room.soundfont },
       serverTime: Date.now(),
     };
   }

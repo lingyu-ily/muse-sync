@@ -361,7 +361,7 @@ if (fs.existsSync(clientDistDir)) {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-const wsHandle = attachWebSocketHandler(wss, roomManager);
+const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager);
 broadcastRef = (code, msg) => {
   wsHandle.broadcastToRoom(code, msg);
 };

@@ -15,6 +15,7 @@ import {
   type ReadyCheckState,
   type RoomScoreState,
   type RoomSettings,
+  type RoomSoundFontState,
   type VelocityConfig,
 } from '@muse-sync/shared';
 import {
@@ -26,15 +27,19 @@ import {
   FileAudio,
   FileMusic,
   Loader2,
+  Lock,
   LogOut,
   MessageSquare,
   Play,
+  Radio,
+  RefreshCw,
   Sparkles,
   Square,
   Timer,
   Users,
   Volume2,
   Wifi,
+  X,
 } from 'lucide-react';
 import { audioEngine, type MemberMixerState, type SoundFontInfo } from '../audio/audioEngine.js';
 import { triggerDownload, type RecordingFormat } from '../audio/recorder.js';
@@ -131,6 +136,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
 
   // Audio / SF2 / Mixer / Recording state
   const [sfInfo, setSfInfo] = useState<SoundFontInfo>(audioEngine.getStatus());
+  const [roomSoundFont, setRoomSoundFont] = useState<RoomSoundFontState | null>(null);
+  const [syncingToHost, setSyncingToHost] = useState(false);
+  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [headerForcePushed, setHeaderForcePushed] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [masterVolume, setMasterVolume] = useState(85);
   const [mixerMap, setMixerMap] = useState<Record<string, MemberMixerState>>({});
@@ -176,9 +185,22 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const transposeRef = useRef(transpose);
   const heldKeyToNoteRef = useRef<Map<string, number>>(new Map());
   const activeNotesByMemberRef = useRef<Map<string, Set<number>>>(new Map());
+  const isHostRef = useRef(false);
+  const syncToastTimerRef = useRef<number | null>(null);
+  const headerForceTimerRef = useRef<number | null>(null);
+  const lastReportedSfRef = useRef<{
+    id: string | null;
+    source: string | null;
+    reverb: number;
+  } | null>(null);
+
+  const selfMember = members.find((m) => m.id === selfId);
+  const isHost = Boolean(selfMember?.isHost);
+  const isListener = selfMember?.role === 'listener';
 
   selfIdRef.current = selfId;
   membersRef.current = members;
+  isHostRef.current = isHost;
   instrumentRef.current = instrument;
   ffxivRangeRef.current = ffxivRangeMode;
   velocityRef.current = velocityConfig;
@@ -235,6 +257,67 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const unlockAudio = useCallback(async () => {
     await audioEngine.ensureInitialized();
     setAudioUnlocked(true);
+  }, []);
+
+  const showSyncToast = useCallback((message: string) => {
+    setSyncToast(message);
+    if (syncToastTimerRef.current !== null) {
+      window.clearTimeout(syncToastTimerRef.current);
+    }
+    syncToastTimerRef.current = window.setTimeout(() => {
+      setSyncToast(null);
+      syncToastTimerRef.current = null;
+    }, 4200);
+  }, []);
+
+  const applyHostSoundFontLocally = useCallback(
+    async (target: RoomSoundFontState, noticePrefix?: string) => {
+      if (
+        !target.soundfontId ||
+        (target.source !== 'catalog' && target.source !== 'server-local')
+      ) {
+        return;
+      }
+
+      const prevStatus = audioEngine.getStatus();
+      const sameBank = prevStatus.status === 'sf2' && prevStatus.activeId === target.soundfontId;
+
+      setSyncingToHost(true);
+      try {
+        await audioEngine.syncToServerSoundFont(target.soundfontId, target.reverbLevel, {
+          persistPreference: false,
+        });
+        if (audioEngine.isAudioRunning()) {
+          setAudioUnlocked(true);
+        }
+        if (noticePrefix) {
+          const reverbPct = Math.round(target.reverbLevel * 100);
+          const sfLabel = target.soundfontName ?? target.soundfontId;
+          showSyncToast(
+            sameBank
+              ? `${noticePrefix}殘響 ${reverbPct}%`
+              : `${noticePrefix}「${sfLabel}」（殘響 ${reverbPct}%）`
+          );
+        }
+      } catch (err) {
+        showSyncToast(err instanceof Error ? `同步房主音色失敗：${err.message}` : '同步房主音色失敗');
+        throw err;
+      } finally {
+        setSyncingToHost(false);
+      }
+    },
+    [showSyncToast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (syncToastTimerRef.current !== null) {
+        window.clearTimeout(syncToastTimerRef.current);
+      }
+      if (headerForceTimerRef.current !== null) {
+        window.clearTimeout(headerForceTimerRef.current);
+      }
+    };
   }, []);
 
   // Trigger a local note (plays immediately with zero latency + broadcasts over WS)
@@ -416,6 +499,24 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           if (msg.state.score) {
             setScoreState(msg.state.score);
           }
+          if (msg.state.soundfont) {
+            setRoomSoundFont(msg.state.soundfont);
+            const joinedAsHost = Boolean(
+              msg.state.members.find((m) => m.id === msg.state.selfId)?.isHost
+            );
+            isHostRef.current = joinedAsHost;
+            if (
+              !joinedAsHost &&
+              msg.state.soundfont.forceSyncLocked &&
+              msg.state.soundfont.soundfontId &&
+              (msg.state.soundfont.source === 'catalog' ||
+                msg.state.soundfont.source === 'server-local')
+            ) {
+              void applyHostSoundFontLocally(msg.state.soundfont, '已自動跟隨房主音色：').catch(
+                () => undefined
+              );
+            }
+          }
           break;
         }
         case 'room:settings_updated': {
@@ -426,6 +527,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           if (msg.code === 'INVALID_PASSWORD') {
             setNeedPassword(true);
             setJoinError(msg.message);
+          } else if (msg.code === 'SOUNDFONT_ERROR') {
+            showSyncToast(msg.message);
           } else {
             setJoinError(msg.message);
           }
@@ -541,6 +644,23 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           }));
           break;
         }
+        case 'soundfont:state': {
+          setRoomSoundFont(msg.soundfont);
+          break;
+        }
+        case 'soundfont:force_push': {
+          setRoomSoundFont(msg.soundfont);
+          if (!isHostRef.current) {
+            const prefix =
+              msg.reason === 'manual_push'
+                ? `房主 ${msg.triggeredBy} 強制同步音色：`
+                : msg.reason === 'lock_enabled'
+                  ? '房主已開啟強制跟隨音色：'
+                  : '已跟隨房主更新音色：';
+            void applyHostSoundFontLocally(msg.soundfont, prefix).catch(() => undefined);
+          }
+          break;
+        }
       }
     });
 
@@ -562,7 +682,91 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
       client.disconnect();
       audioEngine.allNotesOff();
     };
-  }, [initialPassword, nickname, onLeave, pushRecentNoteVisual, rebuildActiveNotesVisual, roomCode]);
+  }, [
+    applyHostSoundFontLocally,
+    initialPassword,
+    nickname,
+    onLeave,
+    pushRecentNoteVisual,
+    rebuildActiveNotesVisual,
+    roomCode,
+    showSyncToast,
+  ]);
+
+  // Host automatically reports active SoundFont & reverb state to the room
+  useEffect(() => {
+    if (!isHost || wsStatus !== 'connected' || !selfId) {
+      lastReportedSfRef.current = null;
+      return;
+    }
+    if (sfInfo.status === 'loading' || sfInfo.status === 'idle') {
+      return;
+    }
+
+    const payload =
+      sfInfo.status === 'sf2' &&
+      sfInfo.activeId &&
+      (sfInfo.source === 'catalog' ||
+        sfInfo.source === 'server-local' ||
+        sfInfo.source === 'user-custom')
+        ? {
+            soundfontId: sfInfo.activeId,
+            soundfontName: sfInfo.name,
+            source: sfInfo.source as 'catalog' | 'server-local' | 'user-custom',
+            reverbLevel: sfInfo.reverbLevel,
+          }
+        : {
+            soundfontId: null,
+            soundfontName: null,
+            source: null,
+            reverbLevel: sfInfo.reverbLevel,
+          };
+
+    const prev = lastReportedSfRef.current;
+    if (
+      prev &&
+      prev.id === payload.soundfontId &&
+      prev.source === payload.source &&
+      Math.abs(prev.reverb - payload.reverbLevel) < 0.01
+    ) {
+      return;
+    }
+
+    const onlyReverbChanged =
+      prev !== null && prev.id === payload.soundfontId && prev.source === payload.source;
+
+    const sendReport = () => {
+      lastReportedSfRef.current = {
+        id: payload.soundfontId,
+        source: payload.source,
+        reverb: payload.reverbLevel,
+      };
+      wsRef.current?.send({
+        type: 'soundfont:report_host',
+        soundfontId: payload.soundfontId,
+        soundfontName: payload.soundfontName,
+        source: payload.source,
+        reverbLevel: payload.reverbLevel,
+      });
+    };
+
+    if (!onlyReverbChanged) {
+      sendReport();
+      return;
+    }
+
+    const timer = window.setTimeout(sendReport, 200);
+    return () => window.clearTimeout(timer);
+  }, [
+    isHost,
+    wsStatus,
+    selfId,
+    sfInfo.status,
+    sfInfo.activeId,
+    sfInfo.name,
+    sfInfo.source,
+    sfInfo.reverbLevel,
+  ]);
 
   // Web MIDI initialization
   useEffect(() => {
@@ -800,8 +1004,98 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     setSustainActive(false);
   };
 
-  const selfMember = members.find((m) => m.id === selfId);
-  const isListener = selfMember?.role === 'listener';
+  const ensureHostSyncableSnapshot = useCallback(async () => {
+    if (audioEngine.getStatus().status === 'idle') {
+      await audioEngine.ensureInitialized();
+      if (audioEngine.isAudioRunning()) {
+        setAudioUnlocked(true);
+      }
+    }
+    const latest = audioEngine.getStatus();
+    if (
+      latest.status !== 'sf2' ||
+      !latest.activeId ||
+      (latest.source !== 'catalog' && latest.source !== 'server-local')
+    ) {
+      throw new Error('目前音色無法同步給全房（僅支援精選、旗艦與伺服器本地音色庫）');
+    }
+    return {
+      soundfontId: latest.activeId,
+      soundfontName: latest.name,
+      source: latest.source as 'catalog' | 'server-local',
+      reverbLevel: latest.reverbLevel,
+    };
+  }, []);
+
+  const handleForceSyncAll = useCallback(async () => {
+    const snap = await ensureHostSyncableSnapshot();
+    wsRef.current?.send({
+      type: 'soundfont:force_sync',
+      soundfontId: snap.soundfontId,
+      soundfontName: snap.soundfontName,
+      source: snap.source,
+      reverbLevel: snap.reverbLevel,
+    });
+    setHeaderForcePushed(true);
+    if (headerForceTimerRef.current !== null) {
+      window.clearTimeout(headerForceTimerRef.current);
+    }
+    headerForceTimerRef.current = window.setTimeout(() => {
+      setHeaderForcePushed(false);
+      headerForceTimerRef.current = null;
+    }, 2200);
+    showSyncToast(
+      `已強制同步全房音色：「${snap.soundfontName}」（殘響 ${Math.round(snap.reverbLevel * 100)}%）`
+    );
+  }, [ensureHostSyncableSnapshot, showSyncToast]);
+
+  const handleToggleForceLock = useCallback(
+    async (locked: boolean) => {
+      if (locked) {
+        const snap = await ensureHostSyncableSnapshot();
+        wsRef.current?.send({
+          type: 'soundfont:set_force_lock',
+          locked: true,
+          soundfontId: snap.soundfontId,
+          soundfontName: snap.soundfontName,
+          source: snap.source,
+          reverbLevel: snap.reverbLevel,
+        });
+      } else {
+        wsRef.current?.send({
+          type: 'soundfont:set_force_lock',
+          locked: false,
+        });
+      }
+    },
+    [ensureHostSyncableSnapshot]
+  );
+
+  const handleSyncToHost = useCallback(async () => {
+    if (
+      !roomSoundFont?.soundfontId ||
+      (roomSoundFont.source !== 'catalog' && roomSoundFont.source !== 'server-local')
+    ) {
+      return;
+    }
+    await applyHostSoundFontLocally(roomSoundFont, '已同步房主音色：');
+  }, [applyHostSoundFontLocally, roomSoundFont]);
+
+  const hostHasSyncableSf = Boolean(
+    roomSoundFont?.soundfontId &&
+      (roomSoundFont.source === 'catalog' || roomSoundFont.source === 'server-local')
+  );
+  const selfHasSyncableSf =
+    sfInfo.status === 'sf2' &&
+    Boolean(sfInfo.activeId) &&
+    (sfInfo.source === 'catalog' || sfInfo.source === 'server-local');
+  const canHostQuickSync = selfHasSyncableSf || sfInfo.status === 'idle';
+  const isSyncedWithHost = Boolean(
+    hostHasSyncableSf &&
+      sfInfo.status === 'sf2' &&
+      sfInfo.activeId === roomSoundFont?.soundfontId &&
+      Math.abs(sfInfo.reverbLevel - (roomSoundFont?.reverbLevel ?? 1)) < 0.02
+  );
 
   // Password or Join Error Gate
   if (needPassword || (joinError && !settings)) {
@@ -891,32 +1185,137 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             </button>
           )}
 
-          {/* SoundFont selector & manager modal trigger */}
-          <button
-            type="button"
-            onClick={() => setSfModalOpen(true)}
-            title="切換高品質 SoundFont 音色庫、試聽樂器或調整空間殘響"
-            className={`flex items-center gap-1.5 rounded border px-2.5 py-1 transition-colors duration-150 ${
-              sfInfo.status === 'loading'
-                ? 'border-eorzea-aether/60 bg-eorzea-aether/10 text-eorzea-aether'
-                : 'border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold'
-            }`}
-          >
-            {sfInfo.status === 'loading' ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-eorzea-aether" />
-            ) : (
-              <FileAudio className="h-3.5 w-3.5 shrink-0 text-eorzea-gold" />
-            )}
-            <span className="max-w-[165px] truncate text-[11px] font-medium" title={sfInfo.name}>
-              {sfInfo.name}
-            </span>
-            {sfInfo.status === 'loading' && sfInfo.progress && (
-              <span className="tabular-nums text-[10px] font-semibold">
-                {sfInfo.progress.percent}%
+          {/* SoundFont selector & manager modal trigger + quick room sync controls */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSfModalOpen(true)}
+              title={
+                !isHost && isSyncedWithHost
+                  ? '切換高品質 SoundFont 音色庫（目前已與房主音色同步）'
+                  : '切換高品質 SoundFont 音色庫、試聽樂器、調整空間殘響或管理全房同步'
+              }
+              className={`flex items-center gap-1.5 rounded border px-2.5 py-1 transition-colors duration-150 ${
+                sfInfo.status === 'loading'
+                  ? 'border-eorzea-aether/60 bg-eorzea-aether/10 text-eorzea-aether'
+                  : roomSoundFont?.forceSyncLocked
+                    ? 'border-amber-400/60 bg-amber-500/10 text-eorzea-ivory hover:border-amber-300'
+                    : 'border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold'
+              }`}
+            >
+              {sfInfo.status === 'loading' ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-eorzea-aether" />
+              ) : roomSoundFont?.forceSyncLocked ? (
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              ) : (
+                <FileAudio className="h-3.5 w-3.5 shrink-0 text-eorzea-gold" />
+              )}
+              <span className="max-w-[155px] truncate text-[11px] font-medium" title={sfInfo.name}>
+                {sfInfo.name}
               </span>
-            )}
-            <ChevronDown className="h-3 w-3 shrink-0 text-eorzea-muted" />
-          </button>
+              {!isHost && isSyncedWithHost && !roomSoundFont?.forceSyncLocked && (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                  title="已與房主音色同步"
+                />
+              )}
+              {sfInfo.status === 'loading' && sfInfo.progress && (
+                <span className="tabular-nums text-[10px] font-semibold">
+                  {sfInfo.progress.percent}%
+                </span>
+              )}
+              <ChevronDown className="h-3 w-3 shrink-0 text-eorzea-muted" />
+            </button>
+
+            {isHost ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!canHostQuickSync || sfInfo.status === 'loading'}
+                  onClick={() => {
+                    void handleForceSyncAll().catch((err) => {
+                      showSyncToast(err instanceof Error ? err.message : '強制同步失敗');
+                    });
+                  }}
+                  title={
+                    canHostQuickSync
+                      ? '立即強制全房同步房主目前的音色庫與殘響強度'
+                      : '目前使用個人本機自訂音色或備援音色，無法跨裝置同步'
+                  }
+                  className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors duration-150 ${
+                    headerForcePushed
+                      ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                      : !canHostQuickSync || sfInfo.status === 'loading'
+                        ? 'cursor-not-allowed border-eorzea-border bg-eorzea-bg/40 text-eorzea-muted opacity-50'
+                        : 'border-eorzea-gold/60 bg-eorzea-gold/15 text-eorzea-goldBright hover:bg-eorzea-gold/25'
+                  }`}
+                >
+                  {headerForcePushed ? (
+                    <Check className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Radio className="h-3 w-3 shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {headerForcePushed ? '已推送' : '全房同步'}
+                  </span>
+                </button>
+
+                {roomSoundFont?.forceSyncLocked && (
+                  <button
+                    type="button"
+                    onClick={() => setSfModalOpen(true)}
+                    title="已開啟「強制跟隨房主音色」模式，點擊管理或關閉"
+                    className="flex items-center gap-1 rounded border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25"
+                  >
+                    <Lock className="h-3 w-3 shrink-0 text-amber-300" />
+                    <span className="hidden md:inline">強制跟隨中</span>
+                  </button>
+                )}
+              </div>
+            ) : roomSoundFont?.forceSyncLocked ? (
+              hostHasSyncableSf && !isSyncedWithHost ? (
+                <button
+                  type="button"
+                  disabled={syncingToHost || sfInfo.status === 'loading'}
+                  onClick={() => void handleSyncToHost().catch(() => undefined)}
+                  title={`房主已開啟強制跟隨：${roomSoundFont.soundfontName}（殘響 ${Math.round(roomSoundFont.reverbLevel * 100)}%），點擊立即重新同步`}
+                  className="flex items-center gap-1 rounded border border-amber-400/70 bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  {syncingToHost || sfInfo.status === 'loading' ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>重新同步</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSfModalOpen(true)}
+                  title={`房主已開啟強制跟隨模式：${roomSoundFont.soundfontName ?? ''}（殘響 ${Math.round(roomSoundFont.reverbLevel * 100)}%）`}
+                  className="flex items-center gap-1 rounded border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25"
+                >
+                  <Lock className="h-3 w-3 shrink-0 text-amber-300" />
+                  <span className="hidden sm:inline">跟隨房主</span>
+                </button>
+              )
+            ) : hostHasSyncableSf && !isSyncedWithHost ? (
+              <button
+                type="button"
+                disabled={syncingToHost || sfInfo.status === 'loading'}
+                onClick={() => void handleSyncToHost().catch(() => undefined)}
+                title={`一鍵同步房主音色：${roomSoundFont?.soundfontName ?? ''}（殘響 ${Math.round((roomSoundFont?.reverbLevel ?? 1) * 100)}%）`}
+                className="flex items-center gap-1 rounded border border-eorzea-aether/60 bg-eorzea-aether/15 px-2 py-1 text-[11px] font-semibold text-eorzea-aether transition-colors hover:bg-eorzea-aether/25 disabled:opacity-50"
+              >
+                {syncingToHost || sfInfo.status === 'loading' ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3 shrink-0" />
+                )}
+                <span>同步房主</span>
+              </button>
+            ) : null}
+          </div>
 
           {/* Local Ensemble Recording */}
           <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-1.5 py-0.5">
@@ -1301,7 +1700,32 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         sfInfo={sfInfo}
         currentInstrument={instrument}
         onAudioUnlocked={() => setAudioUnlocked(true)}
+        isHost={isHost}
+        roomSoundFont={roomSoundFont}
+        syncingToHost={syncingToHost}
+        onForceSyncAll={handleForceSyncAll}
+        onToggleForceLock={handleToggleForceLock}
+        onSyncToHost={handleSyncToHost}
       />
+
+      {/* Non-intrusive SoundFont Sync Toast */}
+      {syncToast && (
+        <div
+          role="status"
+          className="fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border border-eorzea-gold/60 bg-eorzea-surface/95 px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm"
+        >
+          <Radio className="h-4 w-4 shrink-0 text-eorzea-goldBright" />
+          <span className="leading-snug">{syncToast}</span>
+          <button
+            type="button"
+            aria-label="關閉同步通知"
+            onClick={() => setSyncToast(null)}
+            className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

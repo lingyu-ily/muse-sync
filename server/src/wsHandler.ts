@@ -6,6 +6,7 @@ import {
   type ServerMessage,
 } from '@muse-sync/shared';
 import type { RoomManager } from './roomManager.js';
+import type { SoundFontManager } from './soundfontManager.js';
 
 interface ClientContext {
   id: string;
@@ -21,8 +22,55 @@ export interface WsHandlerHandle {
   broadcastToRoom: (code: string, msg: ServerMessage, excludeId?: string) => void;
 }
 
-export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomManager): WsHandlerHandle {
+export function attachWebSocketHandler(
+  wss: WebSocketServer,
+  roomManager: RoomManager,
+  soundFontManager?: SoundFontManager
+): WsHandlerHandle {
   const clients = new Map<string, ClientContext>();
+
+  const normalizeServerSoundFont = (
+    soundfontId: string | null | undefined,
+    soundfontName: string | null | undefined,
+    source: 'catalog' | 'server-local' | 'user-custom' | null | undefined
+  ):
+    | {
+        ok: true;
+        soundfontId: string | null;
+        soundfontName: string | null;
+        source: 'catalog' | 'server-local' | 'user-custom' | null;
+      }
+    | { ok: false; message: string } => {
+    if (!soundfontId || !source) {
+      return { ok: true, soundfontId: null, soundfontName: null, source: null };
+    }
+    if (source === 'user-custom') {
+      return {
+        ok: true,
+        soundfontId,
+        soundfontName: soundfontName ?? soundfontId,
+        source: 'user-custom',
+      };
+    }
+    if (!soundFontManager) {
+      return {
+        ok: true,
+        soundfontId,
+        soundfontName: soundfontName ?? soundfontId,
+        source,
+      };
+    }
+    const item = soundFontManager.getItemStatus(soundfontId);
+    if (!item) {
+      return { ok: false, message: '找不到指定的伺服器 SoundFont 音色庫，無法同步' };
+    }
+    return {
+      ok: true,
+      soundfontId: item.id,
+      soundfontName: item.name,
+      source: item.tier === 'server-local' ? 'server-local' : 'catalog',
+    };
+  };
 
   const send = (ws: WebSocket, msg: ServerMessage): void => {
     if (ws.readyState === ws.OPEN) {
@@ -57,6 +105,9 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
       if (scoreState) {
         broadcastToRoom(code, { type: 'score:tracks_updated', trackAssignments: scoreState.trackAssignments });
         broadcastToRoom(code, { type: 'score:playback_updated', playback: scoreState.playback });
+      }
+      if (result.soundfontState) {
+        broadcastToRoom(code, { type: 'soundfont:state', soundfont: result.soundfontState });
       }
       if (result.systemMessage) {
         broadcastToRoom(code, { type: 'chat:message', message: result.systemMessage });
@@ -222,7 +273,144 @@ export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomMa
           }
           broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.oldHost });
           broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.newHost });
+          broadcastToRoom(ctx.roomCode, { type: 'soundfont:state', soundfont: res.soundfont });
           broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'soundfont:report_host': {
+          if (!ctx.roomCode) return;
+          const normalized = normalizeServerSoundFont(msg.soundfontId, msg.soundfontName, msg.source);
+          if (!normalized.ok) return;
+          const res = roomManager.reportHostSoundFont(ctx.roomCode, ctx.id, {
+            soundfontId: normalized.soundfontId,
+            soundfontName: normalized.soundfontName,
+            source: normalized.source,
+            reverbLevel: msg.reverbLevel,
+          });
+          if (!res.ok || !res.changed) return;
+          broadcastToRoom(ctx.roomCode, { type: 'soundfont:state', soundfont: res.soundfont });
+          if (res.shouldForcePush) {
+            broadcastToRoom(
+              ctx.roomCode,
+              {
+                type: 'soundfont:force_push',
+                soundfont: res.soundfont,
+                triggeredBy: res.triggeredBy,
+                reason: 'host_changed',
+              },
+              ctx.id
+            );
+          }
+          if (res.systemMessage) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          }
+          break;
+        }
+
+        case 'soundfont:force_sync': {
+          if (!ctx.roomCode) return;
+          let snapshot:
+            | {
+                soundfontId?: string;
+                soundfontName?: string;
+                source?: 'catalog' | 'server-local';
+                reverbLevel?: number;
+              }
+            | undefined;
+          if (msg.soundfontId !== undefined || msg.reverbLevel !== undefined) {
+            if (msg.soundfontId !== undefined && msg.source !== undefined) {
+              const normalized = normalizeServerSoundFont(msg.soundfontId, msg.soundfontName, msg.source);
+              if (!normalized.ok) {
+                send(ws, { type: 'room:error', code: 'SOUNDFONT_ERROR', message: normalized.message });
+                return;
+              }
+              snapshot = {
+                soundfontId: normalized.soundfontId ?? undefined,
+                soundfontName: normalized.soundfontName ?? undefined,
+                source:
+                  normalized.source === 'catalog' || normalized.source === 'server-local'
+                    ? normalized.source
+                    : undefined,
+                reverbLevel: msg.reverbLevel,
+              };
+            } else {
+              snapshot = { reverbLevel: msg.reverbLevel };
+            }
+          }
+
+          const res = roomManager.triggerForceSoundFontSync(ctx.roomCode, ctx.id, snapshot);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'SOUNDFONT_ERROR', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'soundfont:state', soundfont: res.soundfont });
+          broadcastToRoom(
+            ctx.roomCode,
+            {
+              type: 'soundfont:force_push',
+              soundfont: res.soundfont,
+              triggeredBy: res.triggeredBy,
+              reason: 'manual_push',
+            },
+            ctx.id
+          );
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'soundfont:set_force_lock': {
+          if (!ctx.roomCode) return;
+          let snapshot:
+            | {
+                soundfontId?: string;
+                soundfontName?: string;
+                source?: 'catalog' | 'server-local';
+                reverbLevel?: number;
+              }
+            | undefined;
+          if (msg.locked && (msg.soundfontId !== undefined || msg.reverbLevel !== undefined)) {
+            if (msg.soundfontId !== undefined && msg.source !== undefined) {
+              const normalized = normalizeServerSoundFont(msg.soundfontId, msg.soundfontName, msg.source);
+              if (!normalized.ok) {
+                send(ws, { type: 'room:error', code: 'SOUNDFONT_ERROR', message: normalized.message });
+                return;
+              }
+              snapshot = {
+                soundfontId: normalized.soundfontId ?? undefined,
+                soundfontName: normalized.soundfontName ?? undefined,
+                source:
+                  normalized.source === 'catalog' || normalized.source === 'server-local'
+                    ? normalized.source
+                    : undefined,
+                reverbLevel: msg.reverbLevel,
+              };
+            } else {
+              snapshot = { reverbLevel: msg.reverbLevel };
+            }
+          }
+
+          const res = roomManager.setForceSoundFontLock(ctx.roomCode, ctx.id, Boolean(msg.locked), snapshot);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'SOUNDFONT_ERROR', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'soundfont:state', soundfont: res.soundfont });
+          if (res.shouldForcePush) {
+            broadcastToRoom(
+              ctx.roomCode,
+              {
+                type: 'soundfont:force_push',
+                soundfont: res.soundfont,
+                triggeredBy: res.triggeredBy,
+                reason: 'lock_enabled',
+              },
+              ctx.id
+            );
+          }
+          if (res.systemMessage) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          }
           break;
         }
 

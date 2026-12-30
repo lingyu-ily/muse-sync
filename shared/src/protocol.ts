@@ -59,6 +59,21 @@ export interface RoomSettings {
   isLocked: boolean;
 }
 
+export type RoomSoundFontSource = 'catalog' | 'server-local' | 'user-custom';
+
+export type RoomSoundFontPushReason = 'manual_push' | 'lock_enabled' | 'host_changed';
+
+export interface RoomSoundFontState {
+  soundfontId: string | null;
+  soundfontName: string | null;
+  source: RoomSoundFontSource | null;
+  reverbLevel: number;
+  forceSyncLocked: boolean;
+  forceSyncSeq: number;
+  updatedAt: number;
+  hostName: string;
+}
+
 export interface RoomSummary {
   code: string;
   name: string;
@@ -81,6 +96,7 @@ export interface RoomFullState {
   readyCheck: ReadyCheckState | null;
   chatHistory: ChatMessage[];
   score: RoomScoreState;
+  soundfont: RoomSoundFontState;
   serverTime: number;
 }
 
@@ -124,6 +140,28 @@ export type ClientMessage =
   | { type: 'score:select_tracks'; trackIds: string[] }
   | { type: 'score:transport'; command: ScoreTransportCommand }
   | { type: 'score:step_ready'; stepIndex: number; ready: boolean }
+  | {
+      type: 'soundfont:report_host';
+      soundfontId: string | null;
+      soundfontName: string | null;
+      source: RoomSoundFontSource | null;
+      reverbLevel: number;
+    }
+  | {
+      type: 'soundfont:force_sync';
+      soundfontId?: string;
+      soundfontName?: string;
+      source?: 'catalog' | 'server-local';
+      reverbLevel?: number;
+    }
+  | {
+      type: 'soundfont:set_force_lock';
+      locked: boolean;
+      soundfontId?: string;
+      soundfontName?: string;
+      source?: 'catalog' | 'server-local';
+      reverbLevel?: number;
+    }
   | { type: 'sync:ping'; clientTime: number };
 
 // ---------- Server -> Client Messages ----------
@@ -156,6 +194,13 @@ export type ServerMessage =
   | { type: 'score:item_updated'; item: RoomScoreItem }
   | { type: 'score:playback_updated'; playback: RoomScorePlaybackState }
   | { type: 'score:tracks_updated'; trackAssignments: Record<string, string[]> }
+  | { type: 'soundfont:state'; soundfont: RoomSoundFontState }
+  | {
+      type: 'soundfont:force_push';
+      soundfont: RoomSoundFontState;
+      triggeredBy: string;
+      reason: RoomSoundFontPushReason;
+    }
   | { type: 'sync:pong'; clientTime: number; serverTime: number };
 
 export const ENSEMBLE_CALLOUTS = [

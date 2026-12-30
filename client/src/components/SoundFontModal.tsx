@@ -3,6 +3,7 @@ import {
   formatSoundFontSize,
   getInstrument,
   type FfxivInstrumentId,
+  type RoomSoundFontState,
   type SoundFontCatalogEntry,
   type SoundFontCatalogResponse,
 } from '@muse-sync/shared';
@@ -10,15 +11,19 @@ import {
   AlertCircle,
   Check,
   CloudDownload,
+  Crown,
   Database,
   FileAudio,
   HardDrive,
   Loader2,
+  Lock,
   Music,
+  Radio,
   RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
+  Unlock,
   Upload,
   Volume2,
   Waves,
@@ -38,6 +43,12 @@ interface SoundFontModalProps {
   sfInfo: SoundFontInfo;
   currentInstrument: FfxivInstrumentId;
   onAudioUnlocked: () => void;
+  isHost?: boolean;
+  roomSoundFont?: RoomSoundFontState | null;
+  syncingToHost?: boolean;
+  onForceSyncAll?: () => Promise<void> | void;
+  onToggleForceLock?: (locked: boolean) => Promise<void> | void;
+  onSyncToHost?: () => Promise<void> | void;
 }
 
 const REVERB_PRESETS: readonly { label: string; value: number }[] = [
@@ -53,6 +64,12 @@ export function SoundFontModal({
   sfInfo,
   currentInstrument,
   onAudioUnlocked,
+  isHost = false,
+  roomSoundFont = null,
+  syncingToHost = false,
+  onForceSyncAll,
+  onToggleForceLock,
+  onSyncToHost,
 }: SoundFontModalProps) {
   const [tab, setTab] = useState<'catalog' | 'custom'>('catalog');
   const [catalog, setCatalog] = useState<SoundFontCatalogResponse | null>(null);
@@ -64,16 +81,37 @@ export function SoundFontModal({
     customBanksBytes: 0,
     totalBytes: 0,
   });
-  const [reverbLevel, setReverbLevel] = useState<number>(() => audioEngine.getReverbLevel());
+  const [reverbLevel, setReverbLevel] = useState<number>(() => sfInfo.reverbLevel);
   const [actionError, setActionError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [auditioning, setAuditioning] = useState(false);
+  const [pushingSync, setPushingSync] = useState(false);
+  const [justPushed, setJustPushed] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const auditionTimerRef = useRef<number | null>(null);
+  const pushFeedbackTimerRef = useRef<number | null>(null);
 
   const currentInst = getInstrument(currentInstrument);
+
+  const isLockedByHost = Boolean(!isHost && roomSoundFont?.forceSyncLocked);
+  const hostHasSyncableSf = Boolean(
+    roomSoundFont?.soundfontId &&
+      (roomSoundFont.source === 'catalog' || roomSoundFont.source === 'server-local')
+  );
+  const isHostUsingCustom = roomSoundFont?.source === 'user-custom';
+  const selfHasSyncableSf =
+    sfInfo.status === 'sf2' &&
+    Boolean(sfInfo.activeId) &&
+    (sfInfo.source === 'catalog' || sfInfo.source === 'server-local');
+  const canHostTriggerSync = selfHasSyncableSf || sfInfo.status === 'idle';
+  const isSyncedWithHost = Boolean(
+    hostHasSyncableSf &&
+      sfInfo.status === 'sf2' &&
+      sfInfo.activeId === roomSoundFont?.soundfontId &&
+      Math.abs(sfInfo.reverbLevel - (roomSoundFont?.reverbLevel ?? 1)) < 0.02
+  );
 
   const refreshData = useCallback(async () => {
     setCatalogLoading(true);
@@ -90,11 +128,15 @@ export function SoundFontModal({
   }, []);
 
   useEffect(() => {
+    setReverbLevel(sfInfo.reverbLevel);
+  }, [sfInfo.reverbLevel]);
+
+  useEffect(() => {
     if (!open) return;
     setActionError(null);
-    setReverbLevel(audioEngine.getReverbLevel());
+    setReverbLevel(sfInfo.reverbLevel);
     void refreshData();
-  }, [open, refreshData]);
+  }, [open, refreshData, sfInfo.reverbLevel]);
 
   // Refresh cache/catalog state whenever a SoundFont finishes switching
   useEffect(() => {
@@ -119,6 +161,9 @@ export function SoundFontModal({
       if (auditionTimerRef.current !== null) {
         window.clearTimeout(auditionTimerRef.current);
       }
+      if (pushFeedbackTimerRef.current !== null) {
+        window.clearTimeout(pushFeedbackTimerRef.current);
+      }
     };
   }, []);
 
@@ -139,6 +184,7 @@ export function SoundFontModal({
   if (!open) return null;
 
   const handleSelectCatalog = async (entry: SoundFontCatalogEntry) => {
+    if (isLockedByHost) return;
     setActionError(null);
     try {
       await audioEngine.selectServerSoundFont(entry);
@@ -150,6 +196,7 @@ export function SoundFontModal({
   };
 
   const handleSelectCustom = async (id: string) => {
+    if (isLockedByHost) return;
     setActionError(null);
     try {
       await audioEngine.selectCustomSoundFont(id);
@@ -161,6 +208,10 @@ export function SoundFontModal({
   };
 
   const handleImportFiles = async (fileList: FileList | File[]) => {
+    if (isLockedByHost) {
+      setActionError('房主目前已開啟「強制跟隨房主音色」模式，解除後才能匯入並套用自訂音色');
+      return;
+    }
     const files = Array.from(fileList).filter((f) => /\.(sf2|sf3)$/i.test(f.name));
     if (files.length === 0) {
       setActionError('請選擇副檔名為 .sf2 或 .sf3 的 SoundFont 檔案');
@@ -217,6 +268,7 @@ export function SoundFontModal({
   };
 
   const handleResetDefault = async () => {
+    if (isLockedByHost) return;
     setActionError(null);
     try {
       await audioEngine.resetToDefaultSoundFont();
@@ -224,6 +276,50 @@ export function SoundFontModal({
       await refreshData();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '還原預設音色失敗');
+    }
+  };
+
+  const handleForceSyncClick = async () => {
+    if (!onForceSyncAll) return;
+    setActionError(null);
+    setPushingSync(true);
+    try {
+      await onForceSyncAll();
+      setJustPushed(true);
+      if (pushFeedbackTimerRef.current !== null) {
+        window.clearTimeout(pushFeedbackTimerRef.current);
+      }
+      pushFeedbackTimerRef.current = window.setTimeout(() => {
+        setJustPushed(false);
+      }, 2200);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '強制同步全房失敗');
+    } finally {
+      setPushingSync(false);
+    }
+  };
+
+  const handleToggleLockClick = async () => {
+    if (!onToggleForceLock || !roomSoundFont) return;
+    setActionError(null);
+    setPushingSync(true);
+    try {
+      await onToggleForceLock(!roomSoundFont.forceSyncLocked);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '切換強制跟隨模式失敗');
+    } finally {
+      setPushingSync(false);
+    }
+  };
+
+  const handleSyncToHostClick = async () => {
+    if (!onSyncToHost) return;
+    setActionError(null);
+    try {
+      await onSyncToHost();
+      await refreshData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '同步房主音色失敗');
     }
   };
 
@@ -245,6 +341,7 @@ export function SoundFontModal({
   };
 
   const handleReverbChange = (next: number) => {
+    if (isLockedByHost) return;
     const clamped = Math.max(0, Math.min(2.0, Math.round(next * 100) / 100));
     setReverbLevel(clamped);
     audioEngine.setReverbLevel(clamped);
@@ -390,14 +487,15 @@ export function SoundFontModal({
 
               <button
                 type="button"
-                disabled={isActive || isLoadingThis || cannotDownload}
+                disabled={isActive || isLoadingThis || cannotDownload || isLockedByHost}
+                title={isLockedByHost ? '房主已開啟強制跟隨房主音色模式' : undefined}
                 onClick={() => void handleSelectCatalog(entry)}
                 className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
                   isActive
                     ? 'cursor-default border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                     : isLoadingThis
                       ? 'cursor-wait border border-eorzea-aether/40 bg-eorzea-aether/15 text-eorzea-aether'
-                      : cannotDownload
+                      : cannotDownload || isLockedByHost
                         ? 'cursor-not-allowed border border-eorzea-border bg-eorzea-surface text-eorzea-muted opacity-50'
                         : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
                 }`}
@@ -409,6 +507,11 @@ export function SoundFontModal({
                   </>
                 ) : isActive ? (
                   '使用中'
+                ) : isLockedByHost ? (
+                  <>
+                    <Lock className="h-3 w-3" />
+                    已鎖定
+                  </>
                 ) : isCached || entry.availability === 'ready' ? (
                   '套用音色'
                 ) : (
@@ -530,12 +633,13 @@ export function SoundFontModal({
               <input
                 type="range"
                 aria-label="空間殘響強度"
+                disabled={isLockedByHost}
                 min={0}
                 max={200}
                 step={5}
                 value={Math.round(reverbLevel * 100)}
                 onChange={(e) => handleReverbChange(Number(e.target.value) / 100)}
-                className="flex-1"
+                className="flex-1 disabled:cursor-not-allowed disabled:opacity-50"
               />
             </div>
 
@@ -546,8 +650,9 @@ export function SoundFontModal({
                   <button
                     key={preset.label}
                     type="button"
+                    disabled={isLockedByHost}
                     onClick={() => handleReverbChange(preset.value)}
-                    className={`rounded py-1 text-[11px] font-medium transition-colors ${
+                    className={`rounded py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       active
                         ? 'bg-eorzea-aether/25 text-eorzea-aether ring-1 ring-eorzea-aether/50'
                         : 'bg-eorzea-bg/70 text-eorzea-muted hover:text-eorzea-ivory'
@@ -560,6 +665,215 @@ export function SoundFontModal({
             </div>
           </div>
         </div>
+
+        {/* Room-Wide SoundFont & Reverb Sync Control Panel */}
+        {roomSoundFont && (
+          <div
+            className={`border-b border-eorzea-border px-5 py-3 ${
+              roomSoundFont.forceSyncLocked ? 'bg-amber-500/8' : 'bg-eorzea-bg/55'
+            }`}
+          >
+            {isHost ? (
+              <div className="flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-eorzea-goldBright">
+                    <Crown className="h-3.5 w-3.5 shrink-0" />
+                    <span>全房音色與殘響同步（房主控制）</span>
+                    {roomSoundFont.forceSyncLocked && (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/40">
+                        <Lock className="h-2.5 w-2.5" />
+                        強制跟隨中
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-eorzea-muted">
+                    {selfHasSyncableSf ? (
+                      <>
+                        目前可同步：
+                        <span className="font-medium text-eorzea-ivory">{sfInfo.name}</span>
+                        {' · 殘響 '}
+                        <span className="tabular-nums font-medium text-eorzea-ivory">
+                          {Math.round(sfInfo.reverbLevel * 100)}%
+                        </span>
+                        ；「立即強制同步」會推送一次，開啟「強制跟隨」則持續鎖定全房與新成員。
+                      </>
+                    ) : sfInfo.status === 'idle' ? (
+                      '音訊引擎尚未啟動，點選同步時將自動載入預設伺服器音色並推送給全房成員。'
+                    ) : sfInfo.source === 'user-custom' ? (
+                      <span className="text-amber-300/90">
+                        目前使用個人本機自訂音色（僅存於瀏覽器 IndexedDB），無法跨裝置同步給其他成員；請改選精選／旗艦／伺服器本地音色。
+                      </span>
+                    ) : (
+                      <span className="text-amber-300/90">
+                        目前為備援合成器或音色載入中，請待伺服器音色就緒後再同步。
+                      </span>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!canHostTriggerSync || pushingSync || sfInfo.status === 'loading'}
+                    onClick={() => void handleForceSyncClick()}
+                    title="立刻強制讓房間內所有成員切換為房主目前的音色庫與殘響強度"
+                    className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                      justPushed
+                        ? 'border border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                        : !canHostTriggerSync || pushingSync || sfInfo.status === 'loading'
+                          ? 'cursor-not-allowed border border-eorzea-border bg-eorzea-surface text-eorzea-muted opacity-50'
+                          : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                    }`}
+                  >
+                    {pushingSync ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : justPushed ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Radio className="h-3.5 w-3.5" />
+                    )}
+                    {justPushed ? '已強制推送全房' : '立即強制全房同步'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      pushingSync ||
+                      sfInfo.status === 'loading' ||
+                      (!roomSoundFont.forceSyncLocked && !canHostTriggerSync)
+                    }
+                    onClick={() => void handleToggleLockClick()}
+                    title="開啟後，房主每次切換音色或調整殘響，全房與新加入成員將自動跟隨並鎖定"
+                    className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
+                      roomSoundFont.forceSyncLocked
+                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                        : 'border-eorzea-border bg-eorzea-surface text-eorzea-ivory hover:border-eorzea-gold'
+                    }`}
+                  >
+                    {roomSoundFont.forceSyncLocked ? (
+                      <>
+                        <Lock className="h-3.5 w-3.5 text-amber-300" />
+                        強制跟隨：開啟
+                      </>
+                    ) : (
+                      <>
+                        <Unlock className="h-3.5 w-3.5 text-eorzea-muted" />
+                        強制跟隨：關閉
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-eorzea-ivory">
+                    {isLockedByHost ? (
+                      <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                    ) : (
+                      <Radio className="h-3.5 w-3.5 shrink-0 text-eorzea-aether" />
+                    )}
+                    <span>
+                      房主音色同步（房主：{roomSoundFont.hostName || '房主'}）
+                    </span>
+                    {isLockedByHost ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/40">
+                        房主強制跟隨中
+                      </span>
+                    ) : isSyncedWithHost ? (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <Check className="h-2.5 w-2.5" />
+                        已與房主同步
+                      </span>
+                    ) : hostHasSyncableSf ? (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-eorzea-aether/20 px-1.5 py-0.5 text-[10px] font-semibold text-eorzea-aether">
+                        與房主不同
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-[11px] text-eorzea-muted">
+                    {hostHasSyncableSf ? (
+                      <>
+                        房主目前設定：
+                        <span className="font-medium text-eorzea-ivory">
+                          {roomSoundFont.soundfontName}
+                        </span>
+                        {' · 殘響 '}
+                        <span className="tabular-nums font-medium text-eorzea-ivory">
+                          {Math.round(roomSoundFont.reverbLevel * 100)}%
+                        </span>
+                        {isLockedByHost
+                          ? '（已鎖定跟隨房主設定，解除後可自由切換）'
+                          : '（同步不會覆寫您本機儲存的個人預設音色）'}
+                      </>
+                    ) : isHostUsingCustom ? (
+                      `房主目前使用本機自訂音色「${roomSoundFont.soundfontName ?? '自訂音色'}」，無法跨裝置同步。`
+                    ) : (
+                      '房主尚未載入伺服器音色庫，待房主選擇音色後即可一鍵同步。'
+                    )}
+                  </p>
+                </div>
+
+                {hostHasSyncableSf && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {isLockedByHost ? (
+                      isSyncedWithHost ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300">
+                          <Check className="h-3.5 w-3.5" />
+                          已鎖定同步
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={syncingToHost || sfInfo.status === 'loading'}
+                          onClick={() => void handleSyncToHostClick()}
+                          className="flex items-center gap-1.5 rounded-md border border-amber-400/70 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+                        >
+                          {syncingToHost || sfInfo.status === 'loading' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          立即重新同步
+                        </button>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isSyncedWithHost || syncingToHost || sfInfo.status === 'loading'}
+                        onClick={() => void handleSyncToHostClick()}
+                        className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                          isSyncedWithHost
+                            ? 'cursor-default border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : syncingToHost || sfInfo.status === 'loading'
+                              ? 'cursor-wait border border-eorzea-aether/40 bg-eorzea-aether/15 text-eorzea-aether'
+                              : 'bg-eorzea-aether text-eorzea-bg hover:bg-cyan-300'
+                        }`}
+                      >
+                        {syncingToHost || sfInfo.status === 'loading' ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            同步中...
+                          </>
+                        ) : isSyncedWithHost ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            已同步房主
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            一鍵同步房主音色
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Error Banner */}
         {(actionError || sfInfo.error) && (
@@ -755,15 +1069,24 @@ export function SoundFontModal({
                         <div className="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
-                            disabled={isActive || isLoadingThis}
+                            disabled={isActive || isLoadingThis || isLockedByHost}
+                            title={isLockedByHost ? '房主已開啟強制跟隨房主音色模式' : undefined}
                             onClick={() => void handleSelectCustom(bank.id)}
                             className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors ${
                               isActive
                                 ? 'cursor-default border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                                : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                                : isLockedByHost
+                                  ? 'cursor-not-allowed border border-eorzea-border bg-eorzea-surface text-eorzea-muted opacity-50'
+                                  : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
                             }`}
                           >
-                            {isLoadingThis ? '套用中...' : isActive ? '使用中' : '套用'}
+                            {isLoadingThis
+                              ? '套用中...'
+                              : isActive
+                                ? '使用中'
+                                : isLockedByHost
+                                  ? '已鎖定'
+                                  : '套用'}
                           </button>
                           <button
                             type="button"
@@ -807,8 +1130,10 @@ export function SoundFontModal({
             )}
             <button
               type="button"
+              disabled={isLockedByHost}
+              title={isLockedByHost ? '房主已開啟強制跟隨房主音色模式' : undefined}
               onClick={() => void handleResetDefault()}
-              className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors hover:border-eorzea-gold hover:text-eorzea-ivory"
+              className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors hover:border-eorzea-gold hover:text-eorzea-ivory disabled:cursor-not-allowed disabled:opacity-45"
             >
               <RotateCcw className="h-3 w-3" />
               還原預設音色

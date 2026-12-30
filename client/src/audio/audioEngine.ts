@@ -41,6 +41,7 @@ export interface SoundFontInfo {
   name: string;
   isCustom: boolean;
   source: SoundFontSource;
+  reverbLevel: number;
   progress?: SoundFontLoadProgress;
   error?: string;
 }
@@ -158,6 +159,7 @@ export class MuseAudioEngine {
     name: '尚未啟動音訊',
     isCustom: false,
     source: 'none',
+    reverbLevel: this.reverbLevel,
   };
   private readonly statusListeners = new Set<StatusListener>();
 
@@ -178,7 +180,8 @@ export class MuseAudioEngine {
   // Concurrency control for SoundFont switching
   private loadToken = 0;
   private activeAbortController: AbortController | null = null;
-  private initPromise: Promise<void> | null = null;
+  private contextPromise: Promise<void> | null = null;
+  private initialLoadPromise: Promise<void> | null = null;
 
   onStatusChange(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
@@ -192,15 +195,23 @@ export class MuseAudioEngine {
     return this.sfInfo;
   }
 
+  isAudioRunning(): boolean {
+    return this.ctx?.state === 'running';
+  }
+
   getReverbLevel(): number {
     return this.reverbLevel;
   }
 
-  setReverbLevel(level: number): void {
+  setReverbLevel(level: number, options?: { persistPreference?: boolean }): void {
     const clamped = Math.max(0, Math.min(2.0, Number.isFinite(level) ? level : 1.0));
-    this.reverbLevel = clamped;
-    writeSavedReverbLevel(clamped);
+    const rounded = Math.round(clamped * 100) / 100;
+    this.reverbLevel = rounded;
+    if (options?.persistPreference !== false) {
+      writeSavedReverbLevel(rounded);
+    }
     this.applyReverbToSynth();
+    this.setStatus(this.sfInfo);
   }
 
   private applyReverbToSynth(): void {
@@ -213,28 +224,51 @@ export class MuseAudioEngine {
     }
   }
 
-  private setStatus(next: SoundFontInfo): void {
-    this.sfInfo = next;
-    for (const l of this.statusListeners) l(next);
+  private setStatus(next: Omit<SoundFontInfo, 'reverbLevel'>): void {
+    const merged: SoundFontInfo = {
+      ...next,
+      reverbLevel: this.reverbLevel,
+    };
+    this.sfInfo = merged;
+    for (const l of this.statusListeners) l(merged);
   }
 
-  async ensureInitialized(): Promise<void> {
+  private async ensureContextReady(): Promise<void> {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') {
-        await this.ctx.resume();
+        try {
+          await this.ctx.resume();
+        } catch {
+          // Will resume on next user gesture
+        }
       }
       return;
     }
-    if (this.initPromise) {
-      await this.initPromise;
+    if (this.contextPromise) {
+      await this.contextPromise;
       return;
     }
 
-    this.initPromise = this.initializeInternal();
-    await this.initPromise;
+    this.contextPromise = this.initializeContextInternal();
+    try {
+      await this.contextPromise;
+    } finally {
+      this.contextPromise = null;
+    }
   }
 
-  private async initializeInternal(): Promise<void> {
+  async ensureInitialized(): Promise<void> {
+    await this.ensureContextReady();
+    if (this.sfInfo.status !== 'idle') return;
+    if (!this.initialLoadPromise) {
+      this.initialLoadPromise = this.loadInitialSoundFont().finally(() => {
+        this.initialLoadPromise = null;
+      });
+    }
+    await this.initialLoadPromise;
+  }
+
+  private async initializeContextInternal(): Promise<void> {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -266,8 +300,6 @@ export class MuseAudioEngine {
         // Will resume on first user gesture
       }
     }
-
-    await this.loadInitialSoundFont();
   }
 
   private async ensureSynthInstance(): Promise<WorkletSynthesizer> {
@@ -506,7 +538,7 @@ export class MuseAudioEngine {
     entry: SoundFontCatalogEntry,
     options?: { persistPreference?: boolean }
   ): Promise<void> {
-    await this.ensureInitialized();
+    await this.ensureContextReady();
     const { token, signal } = this.beginLoadOperation();
     const prevInfo = this.sfInfo;
     const source: SoundFontSource = entry.tier === 'server-local' ? 'server-local' : 'catalog';
@@ -677,8 +709,31 @@ export class MuseAudioEngine {
     }
   }
 
+  async syncToServerSoundFont(
+    soundfontId: string,
+    reverbLevel: number,
+    options?: { persistPreference?: boolean }
+  ): Promise<void> {
+    const persist = options?.persistPreference ?? false;
+    this.setReverbLevel(reverbLevel, { persistPreference: persist });
+
+    // Already on the exact target SoundFont — avoid reloading / interrupting active notes
+    if (this.sfInfo.status === 'sf2' && this.sfInfo.activeId === soundfontId) {
+      return;
+    }
+
+    await this.ensureContextReady();
+    const catalog = await this.fetchServerCatalog();
+    const entry = catalog?.items.find((item) => item.id === soundfontId);
+    if (!entry) {
+      throw new Error('伺服器音色目錄中找不到房主指定的音色庫');
+    }
+
+    await this.selectServerSoundFont(entry, { persistPreference: persist });
+  }
+
   async importCustomSoundFont(file: File): Promise<CustomSoundFontMeta> {
-    await this.ensureInitialized();
+    await this.ensureContextReady();
     const buffer = await file.arrayBuffer();
     if (!isValidRiffSoundFont(buffer)) {
       throw new Error('檔案格式無效，請確認為有效的 .sf2 或 .sf3 SoundFont 檔案');
@@ -690,7 +745,7 @@ export class MuseAudioEngine {
   }
 
   async selectCustomSoundFont(customId: string): Promise<void> {
-    await this.ensureInitialized();
+    await this.ensureContextReady();
     const stored = await loadCustomSoundFont(customId);
     if (!stored || !isValidRiffSoundFont(stored.data)) {
       throw new Error('找不到此自訂音色包或檔案已損毀');
