@@ -1,0 +1,93 @@
+{
+  "_comment": "Pterodactyl / Calagopus compatible Egg for Muse-Sync (FFXIV Real-Time Ensemble Web App)",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-12-30T14:30:00+00:00",
+  "name": "Muse-Sync (FFXIV Ensemble)",
+  "author": "lingyu-ily",
+  "description": "Muse-Sync — FFXIV 多人即時合奏網站（單一埠號整合前端、WebSocket、28 種 FFXIV 樂器與本地託管 SoundFont2）。支援 Calagopus / Pterodactyl 面板一鍵部署。",
+  "features": null,
+  "docker_images": {
+    "Node.js 22": "ghcr.io/parkervcp/yolks:nodejs_22",
+    "Node.js 24": "ghcr.io/parkervcp/yolks:nodejs_24"
+  },
+  "file_denylist": [],
+  "startup": "if [[ \"${AUTO_UPDATE}\" == \"1\" ]] && [[ -d .git ]]; then git pull origin \"${GIT_BRANCH}\" && npm install && npm run setup:soundfont && npm run build; fi; if [[ ! -f server/public/soundfonts/default.sf2 ]]; then npm run setup:soundfont; fi; node server/dist/index.js",
+  "config": {
+    "files": "{}",
+    "startup": "{\r\n    \"done\": \"Muse-Sync server listening\"\r\n}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/ash\nset -e\n\napk add --no-cache git curl ca-certificates\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO_URL=\"${GIT_REPO}\"\nBRANCH=\"${GIT_BRANCH:-main}\"\n\nif [ -z \"${REPO_URL}\" ]; then\n  echo \"[Muse-Sync] 錯誤：請先設定 GIT_REPO 變數\"\n  exit 1\nfi\n\nif [ -d .git ]; then\n  echo \"[Muse-Sync] 偵測到既有倉庫，更新中...\"\n  git fetch origin \"${BRANCH}\"\n  git checkout \"${BRANCH}\"\n  git reset --hard \"origin/${BRANCH}\"\nelse\n  echo \"[Muse-Sync] 正在複製倉庫 ${REPO_URL} (${BRANCH})...\"\n  git clone --branch \"${BRANCH}\" --single-branch \"${REPO_URL}\" .\nfi\n\necho \"[Muse-Sync] 安裝相依套件...\"\nnpm install\n\necho \"[Muse-Sync] 下載預設 GM SoundFont (TimGM6mb.sf2)...\"\nSOUNDFONT_URL=\"${SOUNDFONT_URL}\" npm run setup:soundfont\n\necho \"[Muse-Sync] 建置前端與後端...\"\nnpm run build\n\necho \"[Muse-Sync] 安裝完成！\"\n",
+      "container": "node:22-alpine",
+      "entrypoint": "ash"
+    }
+  },
+  "variables": [
+    {
+      "name": "Git Repository URL",
+      "description": "Muse-Sync 的 Git 倉庫位址。",
+      "env_variable": "GIT_REPO",
+      "default_value": "https://github.com/lingyu-ily/muse-sync.git",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:255",
+      "field_type": "text"
+    },
+    {
+      "name": "Git Branch",
+      "description": "要拉取並建置的分支名稱。",
+      "env_variable": "GIT_BRANCH",
+      "default_value": "main",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:64",
+      "field_type": "text"
+    },
+    {
+      "name": "Auto Update on Start",
+      "description": "每次啟動時是否自動執行 git pull 並重新建置（1 = 開啟，0 = 關閉）。",
+      "env_variable": "AUTO_UPDATE",
+      "default_value": "0",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|boolean",
+      "field_type": "text"
+    },
+    {
+      "name": "Max Rooms",
+      "description": "伺服器允許同時開啟的最大合奏房間數。",
+      "env_variable": "MAX_ROOMS",
+      "default_value": "100",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|min:1|max:2000",
+      "field_type": "text"
+    },
+    {
+      "name": "Default Max Players per Room",
+      "description": "建立新房間時的預設人數上限（2–16）。",
+      "env_variable": "DEFAULT_MAX_PLAYERS",
+      "default_value": "8",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|min:2|max:16",
+      "field_type": "text"
+    },
+    {
+      "name": "Custom Default SoundFont URL",
+      "description": "（選填）自訂預設 .sf2 音色包下載連結；留空則自動下載開源 TimGM6mb.sf2。",
+      "env_variable": "SOUNDFONT_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|max:512",
+      "field_type": "text"
+    }
+  ]
+}

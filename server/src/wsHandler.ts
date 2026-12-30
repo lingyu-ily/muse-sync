@@ -1,0 +1,367 @@
+import crypto from 'node:crypto';
+import type { WebSocket, WebSocketServer } from 'ws';
+import {
+  isValidInstrumentId,
+  type ClientMessage,
+  type ServerMessage,
+} from '@muse-sync/shared';
+import type { RoomManager } from './roomManager.js';
+
+interface ClientContext {
+  id: string;
+  ws: WebSocket;
+  roomCode: string | null;
+  lastChatAt: number;
+  lastPingRtt: number;
+  isAlive: boolean;
+}
+
+export interface WsHandlerHandle {
+  stop: () => void;
+  broadcastToRoom: (code: string, msg: ServerMessage, excludeId?: string) => void;
+}
+
+export function attachWebSocketHandler(wss: WebSocketServer, roomManager: RoomManager): WsHandlerHandle {
+  const clients = new Map<string, ClientContext>();
+
+  const send = (ws: WebSocket, msg: ServerMessage): void => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  };
+
+  const broadcastToRoom = (code: string, msg: ServerMessage, excludeId?: string): void => {
+    const payload = JSON.stringify(msg);
+    const memberIds = roomManager.getRoomMemberIds(code);
+    for (const id of memberIds) {
+      if (excludeId && id === excludeId) continue;
+      const ctx = clients.get(id);
+      if (ctx && ctx.ws.readyState === ctx.ws.OPEN) {
+        ctx.ws.send(payload);
+      }
+    }
+  };
+
+  const leaveCurrentRoom = (ctx: ClientContext): void => {
+    if (!ctx.roomCode) return;
+    const code = ctx.roomCode;
+    ctx.roomCode = null;
+    const result = roomManager.leaveRoom(code, ctx.id);
+    if (result.member) {
+      broadcastToRoom(code, {
+        type: 'member:left',
+        memberId: ctx.id,
+        newHostId: result.newHost?.id,
+      });
+      if (result.systemMessage) {
+        broadcastToRoom(code, { type: 'chat:message', message: result.systemMessage });
+      }
+    }
+  };
+
+  wss.on('connection', (ws) => {
+    const ctx: ClientContext = {
+      id: crypto.randomUUID(),
+      ws,
+      roomCode: null,
+      lastChatAt: 0,
+      lastPingRtt: 0,
+      isAlive: true,
+    };
+    clients.set(ctx.id, ctx);
+
+    ws.on('pong', () => {
+      ctx.isAlive = true;
+    });
+
+    ws.on('message', (raw) => {
+      let msg: ClientMessage;
+      try {
+        msg = JSON.parse(raw.toString()) as ClientMessage;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.type !== 'string') return;
+
+      switch (msg.type) {
+        case 'sync:ping': {
+          const now = Date.now();
+          send(ws, { type: 'sync:pong', clientTime: msg.clientTime, serverTime: now });
+          if (typeof msg.clientTime === 'number' && ctx.roomCode) {
+            // Client also reports RTT on subsequent pings if needed; approximate one-way via pong echo
+          }
+          break;
+        }
+
+        case 'room:join': {
+          if (ctx.roomCode) {
+            leaveCurrentRoom(ctx);
+          }
+          const res = roomManager.joinRoom(ctx.id, {
+            code: msg.code,
+            nickname: msg.nickname,
+            password: msg.password,
+            instrument: msg.instrument,
+            role: msg.role,
+          });
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: res.code, message: res.message });
+            return;
+          }
+          ctx.roomCode = res.state.code;
+          send(ws, { type: 'room:state', state: res.state });
+          broadcastToRoom(res.state.code, { type: 'member:joined', member: res.member }, ctx.id);
+          broadcastToRoom(res.state.code, { type: 'chat:message', message: res.systemMessage }, ctx.id);
+          break;
+        }
+
+        case 'room:leave': {
+          leaveCurrentRoom(ctx);
+          break;
+        }
+
+        case 'room:update_settings': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.updateSettings(ctx.roomCode, ctx.id, {
+            name: msg.name,
+            isPublic: msg.isPublic,
+            isLocked: msg.isLocked,
+            maxPlayers: msg.maxPlayers,
+          });
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'FORBIDDEN', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'room:settings_updated', settings: res.settings });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'member:set_instrument': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.setInstrument(ctx.roomCode, ctx.id, msg.instrument);
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.member });
+          if (res.systemMessage.text) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          }
+          break;
+        }
+
+        case 'member:set_role': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.setRole(ctx.roomCode, ctx.id, msg.role);
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.member });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          if (msg.role === 'listener') {
+            broadcastToRoom(ctx.roomCode, { type: 'midi:all_notes_off', senderId: ctx.id }, ctx.id);
+          }
+          break;
+        }
+
+        case 'member:set_nickname': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.setNickname(ctx.roomCode, ctx.id, msg.nickname);
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.member });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'host:kick': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.kickMember(ctx.roomCode, ctx.id, msg.targetId);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'FORBIDDEN', message: res.message });
+            return;
+          }
+          const targetCtx = clients.get(msg.targetId);
+          if (targetCtx) {
+            targetCtx.roomCode = null;
+            send(targetCtx.ws, { type: 'room:kicked', reason: '你已被房主移出房間。' });
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'member:left', memberId: msg.targetId });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'host:transfer': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.transferHost(ctx.roomCode, ctx.id, msg.targetId);
+          if (!res.ok) {
+            send(ws, { type: 'room:error', code: 'FORBIDDEN', message: res.message });
+            return;
+          }
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.oldHost });
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member: res.newHost });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'note:on': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.canPerform(ctx.roomCode, ctx.id);
+          if (!member) return;
+          const note = Math.max(0, Math.min(127, Math.round(msg.note)));
+          const velocity = Math.max(1, Math.min(127, Math.round(msg.velocity)));
+          const instrument =
+            msg.instrument && isValidInstrumentId(msg.instrument) ? msg.instrument : member.instrument;
+          broadcastToRoom(
+            ctx.roomCode,
+            { type: 'note:on', senderId: ctx.id, note, velocity, instrument },
+            ctx.id
+          );
+          break;
+        }
+
+        case 'note:off': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.canPerform(ctx.roomCode, ctx.id);
+          if (!member) return;
+          const note = Math.max(0, Math.min(127, Math.round(msg.note)));
+          broadcastToRoom(ctx.roomCode, { type: 'note:off', senderId: ctx.id, note }, ctx.id);
+          break;
+        }
+
+        case 'midi:cc': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.canPerform(ctx.roomCode, ctx.id);
+          if (!member) return;
+          const controller = Math.max(0, Math.min(127, Math.round(msg.controller)));
+          const value = Math.max(0, Math.min(127, Math.round(msg.value)));
+          broadcastToRoom(ctx.roomCode, { type: 'midi:cc', senderId: ctx.id, controller, value }, ctx.id);
+          break;
+        }
+
+        case 'midi:pitch_bend': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.canPerform(ctx.roomCode, ctx.id);
+          if (!member) return;
+          const value = Math.max(-1, Math.min(1, Number(msg.value) || 0));
+          broadcastToRoom(ctx.roomCode, { type: 'midi:pitch_bend', senderId: ctx.id, value }, ctx.id);
+          break;
+        }
+
+        case 'midi:all_notes_off': {
+          if (!ctx.roomCode) return;
+          const member = roomManager.canPerform(ctx.roomCode, ctx.id);
+          if (!member) return;
+          broadcastToRoom(ctx.roomCode, { type: 'midi:all_notes_off', senderId: ctx.id }, ctx.id);
+          break;
+        }
+
+        case 'chat:send': {
+          if (!ctx.roomCode) return;
+          const now = Date.now();
+          if (now - ctx.lastChatAt < 350) return; // Anti-spam throttle
+          ctx.lastChatAt = now;
+          const message = roomManager.addChatMessage(
+            ctx.roomCode,
+            ctx.id,
+            msg.text,
+            msg.kind === 'callout' ? 'callout' : 'user'
+          );
+          if (message) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message });
+          }
+          break;
+        }
+
+        case 'ensemble:ready_check_start': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.startReadyCheck(ctx.roomCode, ctx.id);
+          if (!res.ok) return;
+          broadcastToRoom(ctx.roomCode, { type: 'ensemble:ready_check', readyCheck: res.readyCheck });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'ensemble:ready_response': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.respondReadyCheck(ctx.roomCode, ctx.id, Boolean(msg.ready));
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, { type: 'ensemble:ready_check', readyCheck: res.readyCheck });
+          if (res.systemMessage) {
+            broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          }
+          break;
+        }
+
+        case 'ensemble:count_in_start': {
+          if (!ctx.roomCode) return;
+          const res = roomManager.startCountIn(ctx.roomCode, ctx.id, msg.bpm, msg.beats);
+          if (!res) return;
+          broadcastToRoom(ctx.roomCode, { type: 'ensemble:count_in', countIn: res.countIn });
+          broadcastToRoom(ctx.roomCode, { type: 'chat:message', message: res.systemMessage });
+          break;
+        }
+
+        case 'metronome:update': {
+          if (!ctx.roomCode) return;
+          const state = roomManager.updateMetronome(ctx.roomCode, ctx.id, {
+            enabled: msg.enabled,
+            bpm: msg.bpm,
+            beatsPerBar: msg.beatsPerBar,
+          });
+          if (!state) return;
+          broadcastToRoom(ctx.roomCode, { type: 'metronome:state', metronome: state });
+          break;
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      leaveCurrentRoom(ctx);
+      clients.delete(ctx.id);
+    });
+
+    ws.on('error', () => {
+      leaveCurrentRoom(ctx);
+      clients.delete(ctx.id);
+    });
+  });
+
+  // WebSocket protocol-level heartbeat & RTT latency measurement
+  const pingSentAt = new Map<string, number>();
+  const heartbeatInterval = setInterval(() => {
+    const roomsToBroadcast = new Set<string>();
+
+    for (const [id, ctx] of clients.entries()) {
+      if (!ctx.isAlive) {
+        ctx.ws.terminate();
+        leaveCurrentRoom(ctx);
+        clients.delete(id);
+        continue;
+      }
+      ctx.isAlive = false;
+      pingSentAt.set(id, Date.now());
+      ctx.ws.once('pong', () => {
+        const sent = pingSentAt.get(id);
+        if (sent !== undefined) {
+          const rtt = Math.max(1, Date.now() - sent);
+          ctx.lastPingRtt = rtt;
+          if (ctx.roomCode) {
+            roomManager.updatePing(ctx.roomCode, id, Math.round(rtt / 2));
+          }
+        }
+      });
+      ctx.ws.ping();
+      if (ctx.roomCode) {
+        roomsToBroadcast.add(ctx.roomCode);
+      }
+    }
+
+    for (const code of roomsToBroadcast) {
+      broadcastToRoom(code, { type: 'member:pings', pings: roomManager.getRoomPings(code) });
+    }
+  }, 5_000);
+  heartbeatInterval.unref();
+
+  return {
+    stop: () => {
+      clearInterval(heartbeatInterval);
+    },
+    broadcastToRoom,
+  };
+}

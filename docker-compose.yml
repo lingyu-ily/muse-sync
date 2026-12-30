@@ -1,0 +1,16 @@
+services:
+  muse-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: muse-sync
+    restart: unless-stopped
+    ports:
+      - "${SERVER_PORT:-3000}:3000"
+    environment:
+      SERVER_PORT: "3000"
+      MAX_ROOMS: "${MAX_ROOMS:-100}"
+      DEFAULT_MAX_PLAYERS: "${DEFAULT_MAX_PLAYERS:-8}"
+    volumes:
+      # 可將客製 default.sf2 放入本機 ./soundfonts 目錄覆蓋預設音色包
+      - ./soundfonts:/app/server/public/soundfonts

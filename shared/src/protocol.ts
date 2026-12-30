@@ -1,0 +1,150 @@
+import type { FfxivInstrumentId } from './instruments.js';
+
+export type MemberRole = 'performer' | 'listener';
+
+export interface MemberState {
+  id: string;
+  nickname: string;
+  instrument: FfxivInstrumentId;
+  role: MemberRole;
+  isHost: boolean;
+  color: string;
+  pingMs: number;
+}
+
+export interface MetronomeState {
+  enabled: boolean;
+  bpm: number;
+  beatsPerBar: number;
+  anchorServerTime: number;
+}
+
+export interface ReadyCheckState {
+  active: boolean;
+  initiatedBy: string;
+  startedAt: number;
+  expiresAt: number;
+  responses: Record<string, 'ready' | 'not_ready'>;
+}
+
+export interface CountInState {
+  active: boolean;
+  bpm: number;
+  beats: number;
+  startAtServerTime: number;
+  initiatedBy: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  kind: 'user' | 'system' | 'callout';
+  senderId?: string;
+  senderName?: string;
+  senderColor?: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface RoomSettings {
+  name: string;
+  isPublic: boolean;
+  hasPassword: boolean;
+  maxPlayers: number;
+  isLocked: boolean;
+}
+
+export interface RoomSummary {
+  code: string;
+  name: string;
+  isPublic: boolean;
+  hasPassword: boolean;
+  isLocked: boolean;
+  memberCount: number;
+  performerCount: number;
+  maxPlayers: number;
+  instruments: FfxivInstrumentId[];
+  createdAt: number;
+}
+
+export interface RoomFullState {
+  code: string;
+  settings: RoomSettings;
+  selfId: string;
+  members: MemberState[];
+  metronome: MetronomeState;
+  readyCheck: ReadyCheckState | null;
+  chatHistory: ChatMessage[];
+  serverTime: number;
+}
+
+// ---------- Client -> Server Messages ----------
+
+export type ClientMessage =
+  | {
+      type: 'room:join';
+      code: string;
+      nickname: string;
+      password?: string;
+      instrument?: FfxivInstrumentId;
+      role?: MemberRole;
+    }
+  | { type: 'room:leave' }
+  | {
+      type: 'room:update_settings';
+      name?: string;
+      isPublic?: boolean;
+      isLocked?: boolean;
+      maxPlayers?: number;
+    }
+  | { type: 'member:set_instrument'; instrument: FfxivInstrumentId }
+  | { type: 'member:set_role'; role: MemberRole }
+  | { type: 'member:set_nickname'; nickname: string }
+  | { type: 'host:kick'; targetId: string }
+  | { type: 'host:transfer'; targetId: string }
+  | { type: 'note:on'; note: number; velocity: number; instrument?: FfxivInstrumentId }
+  | { type: 'note:off'; note: number }
+  | { type: 'midi:cc'; controller: number; value: number }
+  | { type: 'midi:pitch_bend'; value: number } // -1.0 to +1.0
+  | { type: 'midi:all_notes_off' }
+  | { type: 'chat:send'; text: string; kind?: 'user' | 'callout' }
+  | { type: 'ensemble:ready_check_start' }
+  | { type: 'ensemble:ready_response'; ready: boolean }
+  | { type: 'ensemble:count_in_start'; bpm: number; beats: number }
+  | { type: 'metronome:update'; enabled?: boolean; bpm?: number; beatsPerBar?: number }
+  | { type: 'sync:ping'; clientTime: number };
+
+// ---------- Server -> Client Messages ----------
+
+export type ServerMessage =
+  | { type: 'room:state'; state: RoomFullState }
+  | { type: 'room:settings_updated'; settings: RoomSettings }
+  | { type: 'room:error'; code: string; message: string }
+  | { type: 'room:kicked'; reason: string }
+  | { type: 'member:joined'; member: MemberState }
+  | { type: 'member:left'; memberId: string; newHostId?: string }
+  | { type: 'member:updated'; member: MemberState }
+  | { type: 'member:pings'; pings: Record<string, number> }
+  | {
+      type: 'note:on';
+      senderId: string;
+      note: number;
+      velocity: number;
+      instrument: FfxivInstrumentId;
+    }
+  | { type: 'note:off'; senderId: string; note: number }
+  | { type: 'midi:cc'; senderId: string; controller: number; value: number }
+  | { type: 'midi:pitch_bend'; senderId: string; value: number }
+  | { type: 'midi:all_notes_off'; senderId: string }
+  | { type: 'chat:message'; message: ChatMessage }
+  | { type: 'ensemble:ready_check'; readyCheck: ReadyCheckState | null }
+  | { type: 'ensemble:count_in'; countIn: CountInState }
+  | { type: 'metronome:state'; metronome: MetronomeState }
+  | { type: 'sync:pong'; clientTime: number; serverTime: number };
+
+export const ENSEMBLE_CALLOUTS = [
+  '準備好了！',
+  '再來一次♪',
+  '請給拍子',
+  '稍等一下，我換個樂器',
+  '演奏超棒！辛苦了♪',
+] as const;

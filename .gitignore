@@ -1,0 +1,14 @@
+node_modules/
+dist/
+shared/dist/
+server/dist/
+client/dist/
+client/public/spessasynth_processor.min.js
+server/public/soundfonts/*.sf2
+server/public/soundfonts/*.sf3
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db
+graphify-out/

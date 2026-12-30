@@ -1,0 +1,1091 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import {
+  DEFAULT_VELOCITY_CONFIG,
+  applyRangeLimit,
+  resolveVelocity,
+  type ChatMessage,
+  type CountInState,
+  type FfxivInstrumentId,
+  type MemberRole,
+  type MemberState,
+  type MetronomeState,
+  type ReadyCheckState,
+  type RoomSettings,
+  type VelocityConfig,
+} from '@muse-sync/shared';
+import {
+  Check,
+  CheckSquare,
+  Circle,
+  Copy,
+  FileAudio,
+  LogOut,
+  MessageSquare,
+  Play,
+  RotateCcw,
+  Square,
+  Timer,
+  Upload,
+  Users,
+  Volume2,
+  Wifi,
+} from 'lucide-react';
+import { audioEngine, type MemberMixerState, type SoundFontInfo } from '../audio/audioEngine.js';
+import { triggerDownload, type RecordingFormat } from '../audio/recorder.js';
+import { ChatPanel } from '../components/ChatPanel.js';
+import { InputControls } from '../components/InputControls.js';
+import { InstrumentPicker } from '../components/InstrumentPicker.js';
+import { MemberMixer } from '../components/MemberMixer.js';
+import { StageVisualizer, type ActiveNoteVisual } from '../components/StageVisualizer.js';
+import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
+import { mapKeyToMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
+import { WebMidiManager, type MidiDeviceInfo } from '../input/midiManager.js';
+import { MuseWsClient, type WsConnectionStatus } from '../net/wsClient.js';
+
+interface RoomPageProps {
+  roomCode: string;
+  nickname: string;
+  initialPassword?: string;
+  onLeave: () => void;
+}
+
+const PREFS_KEY = 'muse-sync-prefs-v1';
+
+interface StoredPrefs {
+  instrument?: FfxivInstrumentId;
+  velocityConfig?: VelocityConfig;
+  ffxivRangeMode?: boolean;
+  keyboardLayout?: KeyboardLayoutMode;
+  baseOctave?: number;
+}
+
+function loadPrefs(): StoredPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    return raw ? (JSON.parse(raw) as StoredPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function formatDuration(ms: number): string {
+  const sec = Math.floor(ms / 1000);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomPageProps) {
+  const prefs = useRef<StoredPrefs>(loadPrefs()).current;
+
+  // Connection & Room state
+  const wsRef = useRef<MuseWsClient | null>(null);
+  const midiRef = useRef<WebMidiManager | null>(null);
+  const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [needPassword, setNeedPassword] = useState(false);
+  const [passwordDraft, setPasswordDraft] = useState(initialPassword ?? '');
+
+  const [selfId, setSelfId] = useState<string>('');
+  const [settings, setSettings] = useState<RoomSettings | null>(null);
+  const [members, setMembers] = useState<MemberState[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [metronome, setMetronome] = useState<MetronomeState>({
+    enabled: false,
+    bpm: 120,
+    beatsPerBar: 4,
+    anchorServerTime: Date.now(),
+  });
+  const [readyCheck, setReadyCheck] = useState<ReadyCheckState | null>(null);
+  const [countIn, setCountIn] = useState<CountInState | null>(null);
+  const [countInDisplay, setCountInDisplay] = useState<string | null>(null);
+  const [metronomeBeat, setMetronomeBeat] = useState<number | null>(null);
+
+  // Local performance state
+  const [instrument, setInstrument] = useState<FfxivInstrumentId>(prefs.instrument ?? 'harp');
+  const [velocityConfig, setVelocityConfig] = useState<VelocityConfig>(
+    prefs.velocityConfig ?? DEFAULT_VELOCITY_CONFIG
+  );
+  const [ffxivRangeMode, setFfxivRangeMode] = useState<boolean>(prefs.ffxivRangeMode ?? false);
+  const [keyboardLayout, setKeyboardLayout] = useState<KeyboardLayoutMode>(prefs.keyboardLayout ?? 'piano');
+  const [baseOctave, setBaseOctave] = useState<number>(prefs.baseOctave ?? 3);
+  const [transpose, setTranspose] = useState<number>(0);
+  const [sustainActive, setSustainActive] = useState<boolean>(false);
+
+  // MIDI state
+  const [midiSupported, setMidiSupported] = useState(false);
+  const [midiGranted, setMidiGranted] = useState(false);
+  const [midiDevices, setMidiDevices] = useState<MidiDeviceInfo[]>([]);
+  const [selectedMidiDevice, setSelectedMidiDevice] = useState('all');
+  const [midiChannelFilter, setMidiChannelFilter] = useState(0);
+  const [lastMidiVelocity, setLastMidiVelocity] = useState<number | null>(null);
+
+  // Audio / SF2 / Mixer / Recording state
+  const [sfInfo, setSfInfo] = useState<SoundFontInfo>(audioEngine.getStatus());
+  const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [masterVolume, setMasterVolume] = useState(85);
+  const [mixerMap, setMixerMap] = useState<Record<string, MemberMixerState>>({});
+  const [activityLevels, setActivityLevels] = useState<Record<string, number>>({});
+  const [activeNotes, setActiveNotes] = useState<Map<number, string[]>>(() => new Map());
+  const [recentNotes, setRecentNotes] = useState<ActiveNoteVisual[]>([]);
+  const [recording, setRecording] = useState(false);
+  const [recordingFormat, setRecordingFormat] = useState<RecordingFormat>('wav');
+  const [recordingMs, setRecordingMs] = useState(0);
+
+  // UI helpers
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [rightTab, setRightTab] = useState<'chat' | 'mixer'>('chat');
+  const sfInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Mutable refs for real-time audio/MIDI callbacks (zero stale closures)
+  const selfIdRef = useRef(selfId);
+  const membersRef = useRef(members);
+  const instrumentRef = useRef(instrument);
+  const ffxivRangeRef = useRef(ffxivRangeMode);
+  const velocityRef = useRef(velocityConfig);
+  const keyboardLayoutRef = useRef(keyboardLayout);
+  const baseOctaveRef = useRef(baseOctave);
+  const transposeRef = useRef(transpose);
+  const heldKeyToNoteRef = useRef<Map<string, number>>(new Map());
+  const activeNotesByMemberRef = useRef<Map<string, Set<number>>>(new Map());
+
+  selfIdRef.current = selfId;
+  membersRef.current = members;
+  instrumentRef.current = instrument;
+  ffxivRangeRef.current = ffxivRangeMode;
+  velocityRef.current = velocityConfig;
+  keyboardLayoutRef.current = keyboardLayout;
+  baseOctaveRef.current = baseOctave;
+  transposeRef.current = transpose;
+
+  // Persist user prefs
+  useEffect(() => {
+    try {
+      const next: StoredPrefs = {
+        instrument,
+        velocityConfig,
+        ffxivRangeMode,
+        keyboardLayout,
+        baseOctave,
+      };
+      localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [instrument, velocityConfig, ffxivRangeMode, keyboardLayout, baseOctave]);
+
+  const rebuildActiveNotesVisual = useCallback(() => {
+    const colorMap = new Map<string, string>();
+    for (const m of membersRef.current) colorMap.set(m.id, m.color);
+
+    const next = new Map<number, string[]>();
+    for (const [memberId, notes] of activeNotesByMemberRef.current.entries()) {
+      const color = colorMap.get(memberId) ?? '#E7CB82';
+      for (const note of notes) {
+        const list = next.get(note) ?? [];
+        list.push(color);
+        next.set(note, list);
+      }
+    }
+    setActiveNotes(next);
+  }, []);
+
+  const pushRecentNoteVisual = useCallback((memberId: string, note: number, velocity: number) => {
+    const member = membersRef.current.find((m) => m.id === memberId);
+    const color = member?.color ?? '#E7CB82';
+    const item: ActiveNoteVisual = {
+      id: `${Date.now()}-${Math.random()}`,
+      memberId,
+      color,
+      note,
+      velocity,
+      createdAt: Date.now(),
+    };
+    setRecentNotes((prev) => [...prev.slice(-36), item]);
+  }, []);
+
+  const unlockAudio = useCallback(async () => {
+    await audioEngine.ensureInitialized();
+    setAudioUnlocked(true);
+  }, []);
+
+  // Trigger a local note (plays immediately with zero latency + broadcasts over WS)
+  const triggerLocalNoteOn = useCallback(
+    (rawNote: number, velocity: number) => {
+      const self = membersRef.current.find((m) => m.id === selfIdRef.current);
+      if (self && self.role === 'listener') return;
+
+      const note = applyRangeLimit(rawNote, ffxivRangeRef.current, 'ignore');
+      if (note === null) return;
+
+      if (!audioUnlocked) {
+        void unlockAudio();
+      }
+
+      const id = selfIdRef.current || 'local';
+      const inst = instrumentRef.current;
+      audioEngine.noteOn(id, inst, note, velocity);
+      wsRef.current?.send({ type: 'note:on', note, velocity, instrument: inst });
+
+      let set = activeNotesByMemberRef.current.get(id);
+      if (!set) {
+        set = new Set();
+        activeNotesByMemberRef.current.set(id, set);
+      }
+      set.add(note);
+      rebuildActiveNotesVisual();
+      pushRecentNoteVisual(id, note, velocity);
+    },
+    [audioUnlocked, pushRecentNoteVisual, rebuildActiveNotesVisual, unlockAudio]
+  );
+
+  const triggerLocalNoteOff = useCallback(
+    (rawNote: number) => {
+      const note = Math.max(0, Math.min(127, Math.round(rawNote)));
+      const id = selfIdRef.current || 'local';
+      audioEngine.noteOff(id, note);
+      wsRef.current?.send({ type: 'note:off', note });
+
+      const set = activeNotesByMemberRef.current.get(id);
+      if (set) {
+        set.delete(note);
+        rebuildActiveNotesVisual();
+      }
+    },
+    [rebuildActiveNotesVisual]
+  );
+
+  const triggerLocalCC = useCallback((controller: number, value: number) => {
+    const id = selfIdRef.current || 'local';
+    if (controller === 64) {
+      setSustainActive(value >= 64);
+    }
+    audioEngine.controlChange(id, controller, value);
+    wsRef.current?.send({ type: 'midi:cc', controller, value });
+  }, []);
+
+  const triggerLocalPitchBend = useCallback((normalized: number) => {
+    const id = selfIdRef.current || 'local';
+    audioEngine.pitchBend(id, normalized);
+    wsRef.current?.send({ type: 'midi:pitch_bend', value: normalized });
+  }, []);
+
+  // Subscribe to audio engine status & decay activity meters
+  useEffect(() => {
+    const unsub = audioEngine.onStatusChange(setSfInfo);
+    const meterTimer = setInterval(() => {
+      const levels = audioEngine.sampleActivityLevels();
+      setActivityLevels(levels);
+      const now = Date.now();
+      setRecentNotes((prev) => (prev.length > 0 ? prev.filter((n) => now - n.createdAt < 750) : prev));
+    }, 65);
+    return () => {
+      unsub();
+      clearInterval(meterTimer);
+    };
+  }, []);
+
+  // Recording elapsed timer
+  useEffect(() => {
+    if (!recording) return;
+    const start = Date.now();
+    const timer = setInterval(() => setRecordingMs(Date.now() - start), 250);
+    return () => clearInterval(timer);
+  }, [recording]);
+
+  // Connect WebSocket and join room
+  const joinWithPassword = useCallback(
+    (pw?: string) => {
+      setJoinError(null);
+      setNeedPassword(false);
+      wsRef.current?.send({
+        type: 'room:join',
+        code: roomCode,
+        nickname,
+        password: pw,
+        instrument: instrumentRef.current,
+        role: 'performer',
+      });
+    },
+    [nickname, roomCode]
+  );
+
+  useEffect(() => {
+    const client = new MuseWsClient();
+    wsRef.current = client;
+
+    const unsubStatus = client.onStatusChange(setWsStatus);
+    const unsubMsg = client.onMessage((msg) => {
+      switch (msg.type) {
+        case 'room:state': {
+          setJoinError(null);
+          setNeedPassword(false);
+          setSelfId(msg.state.selfId);
+          setSettings(msg.state.settings);
+          setMembers(msg.state.members);
+          setMessages(msg.state.chatHistory);
+          setMetronome(msg.state.metronome);
+          setReadyCheck(msg.state.readyCheck);
+          break;
+        }
+        case 'room:settings_updated': {
+          setSettings(msg.settings);
+          break;
+        }
+        case 'room:error': {
+          if (msg.code === 'INVALID_PASSWORD') {
+            setNeedPassword(true);
+            setJoinError(msg.message);
+          } else {
+            setJoinError(msg.message);
+          }
+          break;
+        }
+        case 'room:kicked': {
+          audioEngine.allNotesOff();
+          alert(msg.reason);
+          onLeave();
+          break;
+        }
+        case 'member:joined': {
+          setMembers((prev) => [...prev.filter((m) => m.id !== msg.member.id), msg.member]);
+          break;
+        }
+        case 'member:left': {
+          audioEngine.removeMember(msg.memberId);
+          activeNotesByMemberRef.current.delete(msg.memberId);
+          rebuildActiveNotesVisual();
+          setMembers((prev) =>
+            prev
+              .filter((m) => m.id !== msg.memberId)
+              .map((m) => (msg.newHostId && m.id === msg.newHostId ? { ...m, isHost: true } : m))
+          );
+          break;
+        }
+        case 'member:updated': {
+          setMembers((prev) => prev.map((m) => (m.id === msg.member.id ? msg.member : m)));
+          break;
+        }
+        case 'member:pings': {
+          setMembers((prev) =>
+            prev.map((m) => (msg.pings[m.id] !== undefined ? { ...m, pingMs: msg.pings[m.id] } : m))
+          );
+          break;
+        }
+        case 'note:on': {
+          audioEngine.noteOn(msg.senderId, msg.instrument, msg.note, msg.velocity);
+          let set = activeNotesByMemberRef.current.get(msg.senderId);
+          if (!set) {
+            set = new Set();
+            activeNotesByMemberRef.current.set(msg.senderId, set);
+          }
+          set.add(msg.note);
+          rebuildActiveNotesVisual();
+          pushRecentNoteVisual(msg.senderId, msg.note, msg.velocity);
+          break;
+        }
+        case 'note:off': {
+          audioEngine.noteOff(msg.senderId, msg.note);
+          const set = activeNotesByMemberRef.current.get(msg.senderId);
+          if (set) {
+            set.delete(msg.note);
+            rebuildActiveNotesVisual();
+          }
+          break;
+        }
+        case 'midi:cc': {
+          audioEngine.controlChange(msg.senderId, msg.controller, msg.value);
+          break;
+        }
+        case 'midi:pitch_bend': {
+          audioEngine.pitchBend(msg.senderId, msg.value);
+          break;
+        }
+        case 'midi:all_notes_off': {
+          audioEngine.allNotesOff(msg.senderId);
+          activeNotesByMemberRef.current.delete(msg.senderId);
+          rebuildActiveNotesVisual();
+          break;
+        }
+        case 'chat:message': {
+          setMessages((prev) => [...prev.slice(-149), msg.message]);
+          break;
+        }
+        case 'ensemble:ready_check': {
+          setReadyCheck(msg.readyCheck);
+          break;
+        }
+        case 'ensemble:count_in': {
+          setCountIn(msg.countIn);
+          break;
+        }
+        case 'metronome:state': {
+          setMetronome(msg.metronome);
+          break;
+        }
+      }
+    });
+
+    client.connect(() => {
+      client.send({
+        type: 'room:join',
+        code: roomCode,
+        nickname,
+        password: initialPassword,
+        instrument: instrumentRef.current,
+        role: 'performer',
+      });
+    });
+
+    return () => {
+      unsubStatus();
+      unsubMsg();
+      client.send({ type: 'room:leave' });
+      client.disconnect();
+      audioEngine.allNotesOff();
+    };
+  }, [initialPassword, nickname, onLeave, pushRecentNoteVisual, rebuildActiveNotesVisual, roomCode]);
+
+  // Web MIDI initialization
+  useEffect(() => {
+    const manager = new WebMidiManager();
+    midiRef.current = manager;
+    manager.setVelocityConfig(velocityRef.current);
+
+    void manager
+      .init({
+        onNoteOn: (note, velocity, rawVelocity) => {
+          setLastMidiVelocity(rawVelocity);
+          triggerLocalNoteOn(note, velocity);
+        },
+        onNoteOff: (note) => {
+          triggerLocalNoteOff(note);
+        },
+        onControlChange: (controller, value) => {
+          triggerLocalCC(controller, value);
+        },
+        onPitchBend: (normalized) => {
+          triggerLocalPitchBend(normalized);
+        },
+        onDevicesChanged: (devices) => {
+          setMidiDevices(devices);
+        },
+      })
+      .then((res) => {
+        setMidiSupported(res.supported);
+        setMidiGranted(res.granted);
+        setMidiDevices(res.devices);
+      });
+
+    return () => {
+      manager.dispose();
+      midiRef.current = null;
+    };
+  }, [triggerLocalCC, triggerLocalNoteOff, triggerLocalNoteOn, triggerLocalPitchBend]);
+
+  // Sync MIDI manager config changes
+  useEffect(() => {
+    midiRef.current?.setVelocityConfig(velocityConfig);
+  }, [velocityConfig]);
+
+  useEffect(() => {
+    midiRef.current?.setSelectedDevice(selectedMidiDevice);
+  }, [selectedMidiDevice]);
+
+  useEffect(() => {
+    midiRef.current?.setChannelFilter(midiChannelFilter);
+  }, [midiChannelFilter]);
+
+  // Computer keyboard input listener
+  useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || isTypingTarget(e.target)) return;
+
+      if (e.code === 'Space' && keyboardLayoutRef.current !== 'off') {
+        e.preventDefault();
+        triggerLocalCC(64, 127);
+        return;
+      }
+      if (e.code === 'BracketLeft' && keyboardLayoutRef.current !== 'off') {
+        setBaseOctave((o) => Math.max(1, o - 1));
+        return;
+      }
+      if (e.code === 'BracketRight' && keyboardLayoutRef.current !== 'off') {
+        setBaseOctave((o) => Math.min(6, o + 1));
+        return;
+      }
+
+      const midiNote = mapKeyToMidiNote(
+        e.code,
+        keyboardLayoutRef.current,
+        baseOctaveRef.current,
+        transposeRef.current,
+        { shiftKey: e.shiftKey, altKey: e.altKey }
+      );
+      if (midiNote === null) return;
+      e.preventDefault();
+
+      heldKeyToNoteRef.current.set(e.code, midiNote);
+      const vel = resolveVelocity(100, velocityRef.current);
+      triggerLocalNoteOn(midiNote, vel);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && keyboardLayoutRef.current !== 'off') {
+        triggerLocalCC(64, 0);
+        return;
+      }
+      const note = heldKeyToNoteRef.current.get(e.code);
+      if (note !== undefined) {
+        heldKeyToNoteRef.current.delete(e.code);
+        triggerLocalNoteOff(note);
+      }
+    };
+
+    const onBlur = () => {
+      for (const note of heldKeyToNoteRef.current.values()) {
+        triggerLocalNoteOff(note);
+      }
+      heldKeyToNoteRef.current.clear();
+      triggerLocalCC(64, 0);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [triggerLocalCC, triggerLocalNoteOff, triggerLocalNoteOn]);
+
+  // Synchronized Shared Metronome scheduler
+  useEffect(() => {
+    if (!metronome.enabled) {
+      setMetronomeBeat(null);
+      return;
+    }
+
+    const beatMs = 60_000 / metronome.bpm;
+    let lastBeatIdx = -1;
+
+    const tick = () => {
+      const serverNow = wsRef.current?.getServerNow() ?? Date.now();
+      const elapsed = serverNow - metronome.anchorServerTime;
+      if (elapsed < 0) return;
+      const beatIdx = Math.floor(elapsed / beatMs);
+      if (beatIdx !== lastBeatIdx) {
+        lastBeatIdx = beatIdx;
+        const beatInBar = (beatIdx % metronome.beatsPerBar) + 1;
+        setMetronomeBeat(beatInBar);
+        audioEngine.playClick(beatInBar === 1, 0.35);
+      }
+    };
+
+    const interval = setInterval(tick, 18);
+    return () => clearInterval(interval);
+  }, [metronome]);
+
+  // Synchronized FFXIV Ensemble Count-in scheduler
+  useEffect(() => {
+    if (!countIn || !countIn.active) return;
+
+    const beatMs = 60_000 / countIn.bpm;
+    let lastBeat = -1;
+    let finished = false;
+
+    const tick = () => {
+      if (finished) return;
+      const serverNow = wsRef.current?.getServerNow() ?? Date.now();
+      const elapsed = serverNow - countIn.startAtServerTime;
+      if (elapsed < 0) return;
+
+      const idx = Math.floor(elapsed / beatMs);
+      if (idx < countIn.beats && idx !== lastBeat) {
+        lastBeat = idx;
+        const remaining = countIn.beats - idx;
+        setCountInDisplay(String(remaining));
+        audioEngine.playClick(idx === 0, 0.55);
+      } else if (idx >= countIn.beats && lastBeat !== countIn.beats) {
+        lastBeat = countIn.beats;
+        setCountInDisplay('開始！');
+        audioEngine.playClick(true, 0.65);
+        finished = true;
+        setTimeout(() => {
+          setCountInDisplay(null);
+          setCountIn(null);
+        }, 650);
+      }
+    };
+
+    const interval = setInterval(tick, 16);
+    return () => clearInterval(interval);
+  }, [countIn]);
+
+  // Handlers
+  const handleSelectInstrument = (next: FfxivInstrumentId) => {
+    setInstrument(next);
+    wsRef.current?.send({ type: 'member:set_instrument', instrument: next });
+  };
+
+  const handleCopyInvite = async () => {
+    const url = `${window.location.origin}/room/${roomCode}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      window.prompt('複製邀請連結：', url);
+    }
+  };
+
+  const handleSf2Import = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      await audioEngine.importCustomSoundFont(file);
+      setAudioUnlocked(true);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '匯入 SoundFont 失敗');
+    }
+  };
+
+  const handleToggleRecording = async () => {
+    if (!recording) {
+      await audioEngine.startRecording(recordingFormat);
+      setAudioUnlocked(true);
+      setRecordingMs(0);
+      setRecording(true);
+    } else {
+      setRecording(false);
+      const result = await audioEngine.stopRecording();
+      if (result) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const safeRoom = (settings?.name ?? roomCode).replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_');
+        triggerDownload(result.blob, `MuseSync_${safeRoom}_${stamp}.${result.ext}`);
+      }
+    }
+  };
+
+  const handleChangeMixer = (memberId: string, patch: Partial<MemberMixerState>) => {
+    audioEngine.setMemberMixer(memberId, patch);
+    setMixerMap((prev) => ({
+      ...prev,
+      [memberId]: {
+        ...(prev[memberId] ?? { volume: 1, muted: false, solo: false }),
+        ...patch,
+      },
+    }));
+  };
+
+  const handlePanic = () => {
+    audioEngine.allNotesOff();
+    wsRef.current?.send({ type: 'midi:all_notes_off' });
+    activeNotesByMemberRef.current.clear();
+    rebuildActiveNotesVisual();
+    setSustainActive(false);
+  };
+
+  const selfMember = members.find((m) => m.id === selfId);
+  const isListener = selfMember?.role === 'listener';
+
+  // Password or Join Error Gate
+  if (needPassword || (joinError && !settings)) {
+    return (
+      <div className="flex min-h-screen items-center justify-center p-4 text-eorzea-ivory">
+        <div className="w-full max-w-sm rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl">
+          <h1 className="font-display text-xl font-bold text-eorzea-goldBright">
+            {needPassword ? '此合奏房間需要密碼' : '無法加入房間'}
+          </h1>
+          <p className="mt-2 text-sm text-red-300">{joinError}</p>
+          {needPassword && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                joinWithPassword(passwordDraft);
+              }}
+              className="mt-4 space-y-3"
+            >
+              <input
+                type="password"
+                autoFocus
+                value={passwordDraft}
+                onChange={(e) => setPasswordDraft(e.target.value)}
+                placeholder="輸入房間密碼"
+                className="w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-2 text-sm text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="w-full rounded bg-eorzea-gold py-2 text-sm font-semibold text-eorzea-bg hover:bg-eorzea-goldBright"
+              >
+                重新驗證並進入
+              </button>
+            </form>
+          )}
+          <button
+            type="button"
+            onClick={onLeave}
+            className="mt-4 w-full rounded border border-eorzea-border py-2 text-sm text-eorzea-muted hover:text-eorzea-ivory"
+          >
+            返回合奏大廳
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-eorzea-bg text-eorzea-ivory">
+      {/* Top Compact Room Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-surface/95 px-4 py-2">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="font-display text-base font-bold tracking-wide text-eorzea-goldBright">
+            Muse-Sync
+          </span>
+          <span className="text-eorzea-border">|</span>
+          <h1 className="truncate text-sm font-semibold text-eorzea-ivory">
+            {settings?.name ?? `房間 ${roomCode}`}
+          </h1>
+          <button
+            type="button"
+            onClick={() => void handleCopyInvite()}
+            title="複製房間邀請連結"
+            className="flex shrink-0 items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/70 px-2 py-1 text-xs tabular-nums text-eorzea-goldBright transition-colors duration-150 hover:border-eorzea-gold"
+          >
+            {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedLink ? '已複製連結' : roomCode}
+          </button>
+          <span
+            className={`hidden items-center gap-1 text-xs tabular-nums md:flex ${
+              wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'
+            }`}
+          >
+            <Wifi className="h-3.5 w-3.5" />
+            {wsStatus === 'connected' ? `${selfMember?.pingMs ?? 0} ms` : '連線中...'}
+          </span>
+        </div>
+
+        {/* Audio, SoundFont, Recording, Leave controls */}
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          {!audioUnlocked && (
+            <button
+              type="button"
+              onClick={() => void unlockAudio()}
+              className="rounded bg-eorzea-gold px-3 py-1 font-semibold text-eorzea-bg hover:bg-eorzea-goldBright"
+            >
+              啟動音訊引擎
+            </button>
+          )}
+
+          {/* SoundFont status & custom .sf2 upload */}
+          <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-2 py-1">
+            <FileAudio className="h-3.5 w-3.5 text-eorzea-gold" />
+            <span className="max-w-[140px] truncate text-[11px] text-eorzea-ivory" title={sfInfo.name}>
+              {sfInfo.name}
+            </span>
+            <input
+              ref={sfInputRef}
+              type="file"
+              accept=".sf2,.sf3"
+              onChange={(e) => void handleSf2Import(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              title="匯入自訂 .sf2 / .sf3 音色包"
+              onClick={() => sfInputRef.current?.click()}
+              className="ml-1 rounded p-0.5 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-goldBright"
+            >
+              <Upload className="h-3.5 w-3.5" />
+            </button>
+            {sfInfo.isCustom && (
+              <button
+                type="button"
+                title="還原預設 SoundFont"
+                onClick={() => void audioEngine.resetToDefaultSoundFont()}
+                className="rounded p-0.5 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-ivory"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Local Ensemble Recording */}
+          <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-1.5 py-0.5">
+            <select
+              aria-label="錄音格式"
+              disabled={recording}
+              value={recordingFormat}
+              onChange={(e) => setRecordingFormat(e.target.value as RecordingFormat)}
+              className="bg-transparent px-1 py-0.5 text-[11px] text-eorzea-muted focus:outline-none disabled:opacity-50"
+            >
+              <option value="wav" className="bg-eorzea-surface">
+                WAV
+              </option>
+              <option value="webm" className="bg-eorzea-surface">
+                WebM
+              </option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleToggleRecording()}
+              className={`flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors duration-150 ${
+                recording
+                  ? 'bg-red-500/25 text-red-300 ring-1 ring-red-500/60'
+                  : 'text-eorzea-ivory hover:bg-eorzea-elevated'
+              }`}
+            >
+              {recording ? (
+                <>
+                  <Square className="h-3 w-3 fill-current" />
+                  <span className="tabular-nums">{formatDuration(recordingMs)}</span>
+                </>
+              ) : (
+                <>
+                  <Circle className="h-3 w-3 fill-red-400 text-red-400" />
+                  錄音
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Master Volume */}
+          <div className="hidden items-center gap-1.5 sm:flex">
+            <Volume2 className="h-3.5 w-3.5 text-eorzea-muted" />
+            <input
+              type="range"
+              aria-label="主音量"
+              min={0}
+              max={125}
+              value={masterVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setMasterVolume(v);
+                audioEngine.setMasterVolume(v / 100);
+              }}
+              className="w-20"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={onLeave}
+            className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors duration-150 hover:border-red-500/50 hover:text-red-300"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            離開
+          </button>
+        </div>
+      </header>
+
+      {/* Ensemble Sync Command Bar (Ready Check / Count-in / Shared Metronome) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-eorzea-border/70 bg-eorzea-bg/90 px-4 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void unlockAudio();
+              wsRef.current?.send({ type: 'ensemble:ready_check_start' });
+            }}
+            className="flex items-center gap-1.5 rounded border border-eorzea-gold/50 bg-eorzea-gold/10 px-2.5 py-1 font-medium text-eorzea-goldBright transition-colors duration-150 hover:bg-eorzea-gold/20"
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            準備確認
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void unlockAudio();
+              wsRef.current?.send({
+                type: 'ensemble:count_in_start',
+                bpm: metronome.bpm,
+                beats: metronome.beatsPerBar,
+              });
+            }}
+            className="flex items-center gap-1.5 rounded border border-eorzea-aether/50 bg-eorzea-aether/10 px-2.5 py-1 font-medium text-eorzea-aether transition-colors duration-150 hover:bg-eorzea-aether/20"
+          >
+            <Play className="h-3.5 w-3.5" />
+            倒數預備拍 ({metronome.beatsPerBar} 拍)
+          </button>
+        </div>
+
+        {/* Shared Metronome Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void unlockAudio();
+              wsRef.current?.send({ type: 'metronome:update', enabled: !metronome.enabled });
+            }}
+            className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-medium transition-colors duration-150 ${
+              metronome.enabled
+                ? 'border-eorzea-gold bg-eorzea-gold text-eorzea-bg'
+                : 'border-eorzea-border bg-eorzea-surface text-eorzea-ivory hover:border-eorzea-goldDim'
+            }`}
+          >
+            <Timer className="h-3.5 w-3.5" />
+            共用節拍器：{metronome.enabled ? '開啟' : '關閉'}
+          </button>
+
+          <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-surface px-2 py-0.5">
+            <span className="text-[11px] text-eorzea-muted">BPM</span>
+            <input
+              type="number"
+              aria-label="節拍器 BPM"
+              min={40}
+              max={240}
+              value={metronome.bpm}
+              onChange={(e) => {
+                const bpm = Math.max(40, Math.min(240, Number(e.target.value) || 120));
+                setMetronome((prev) => ({ ...prev, bpm }));
+                wsRef.current?.send({ type: 'metronome:update', bpm });
+              }}
+              className="w-12 bg-transparent text-center tabular-nums font-semibold text-eorzea-ivory focus:outline-none"
+            />
+          </div>
+
+          <select
+            aria-label="拍號"
+            value={metronome.beatsPerBar}
+            onChange={(e) => {
+              const beatsPerBar = Number(e.target.value);
+              wsRef.current?.send({ type: 'metronome:update', beatsPerBar });
+            }}
+            className="rounded border border-eorzea-border bg-eorzea-surface px-2 py-1 text-xs tabular-nums text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
+          >
+            <option value={3}>3/4 拍</option>
+            <option value={4}>4/4 拍</option>
+            <option value={6}>6/8 拍</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Main 3-Column Workspace */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+        {/* Left Sidebar: Instruments & Input/Velocity Controls */}
+        <aside className="flex w-full shrink-0 flex-col overflow-y-auto border-b border-eorzea-border bg-eorzea-surface/75 lg:w-72 lg:border-r lg:border-b-0 xl:w-80">
+          <InstrumentPicker
+            selected={instrument}
+            disabled={isListener}
+            onSelect={handleSelectInstrument}
+          />
+          <InputControls
+            midiSupported={midiSupported}
+            midiGranted={midiGranted}
+            midiDevices={midiDevices}
+            selectedMidiDevice={selectedMidiDevice}
+            midiChannelFilter={midiChannelFilter}
+            lastMidiVelocity={lastMidiVelocity}
+            velocityConfig={velocityConfig}
+            ffxivRangeMode={ffxivRangeMode}
+            keyboardLayout={keyboardLayout}
+            baseOctave={baseOctave}
+            transpose={transpose}
+            sustainActive={sustainActive}
+            onSelectMidiDevice={setSelectedMidiDevice}
+            onSelectMidiChannel={setMidiChannelFilter}
+            onChangeVelocity={(patch) => setVelocityConfig((prev) => ({ ...prev, ...patch }))}
+            onToggleFfxivRange={setFfxivRangeMode}
+            onChangeKeyboardLayout={setKeyboardLayout}
+            onChangeOctave={setBaseOctave}
+            onChangeTranspose={setTranspose}
+            onPanic={handlePanic}
+          />
+        </aside>
+
+        {/* Center Stage Visualizer */}
+        <main className="flex min-h-[220px] min-w-0 flex-1 flex-col overflow-hidden">
+          <StageVisualizer
+            members={members}
+            selfId={selfId}
+            activityLevels={activityLevels}
+            recentNotes={recentNotes}
+            readyCheck={readyCheck}
+            countIn={countIn}
+            countInDisplay={countInDisplay}
+            metronomeBeat={metronomeBeat}
+            metronomeEnabled={metronome.enabled}
+            onRespondReady={(ready) => wsRef.current?.send({ type: 'ensemble:ready_response', ready })}
+          />
+        </main>
+
+        {/* Right Sidebar: Chat Room & Per-Member Mixer */}
+        <aside className="flex h-72 w-full shrink-0 flex-col border-t border-eorzea-border bg-eorzea-surface/80 lg:h-auto lg:w-80 lg:border-t-0 lg:border-l xl:w-88">
+          <div className="grid grid-cols-2 border-b border-eorzea-border text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setRightTab('chat')}
+              className={`flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
+                rightTab === 'chat'
+                  ? 'border-b-2 border-eorzea-gold text-eorzea-goldBright'
+                  : 'text-eorzea-muted hover:text-eorzea-ivory'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              合奏聊天室
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('mixer')}
+              className={`flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
+                rightTab === 'mixer'
+                  ? 'border-b-2 border-eorzea-gold text-eorzea-goldBright'
+                  : 'text-eorzea-muted hover:text-eorzea-ivory'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              成員與混音 ({members.length})
+            </button>
+          </div>
+
+          {rightTab === 'chat' ? (
+            <ChatPanel
+              messages={messages}
+              onSend={(text, kind) => wsRef.current?.send({ type: 'chat:send', text, kind })}
+            />
+          ) : (
+            <MemberMixer
+              members={members}
+              selfId={selfId}
+              isRoomLocked={Boolean(settings?.isLocked)}
+              activityLevels={activityLevels}
+              mixerMap={mixerMap}
+              onChangeMixer={handleChangeMixer}
+              onChangeMyRole={(role: MemberRole) => wsRef.current?.send({ type: 'member:set_role', role })}
+              onKick={(targetId) => wsRef.current?.send({ type: 'host:kick', targetId })}
+              onTransferHost={(targetId) => wsRef.current?.send({ type: 'host:transfer', targetId })}
+              onToggleLock={() =>
+                wsRef.current?.send({
+                  type: 'room:update_settings',
+                  isLocked: !settings?.isLocked,
+                })
+              }
+            />
+          )}
+        </aside>
+      </div>
+
+      {/* Bottom Collapsible Virtual Keyboard */}
+      <VirtualKeyboard
+        activeNotes={activeNotes}
+        ffxivRangeMode={ffxivRangeMode}
+        velocityConfig={velocityConfig}
+        keyboardLayout={keyboardLayout}
+        baseOctave={baseOctave}
+        transpose={transpose}
+        disabled={isListener}
+        onNoteOn={triggerLocalNoteOn}
+        onNoteOff={triggerLocalNoteOff}
+      />
+    </div>
+  );
+}

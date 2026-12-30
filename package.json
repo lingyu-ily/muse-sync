@@ -1,0 +1,29 @@
+{
+  "name": "muse-sync",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FFXIV 多人即時合奏網站 — 支援全套 28 種 FFXIV 樂器、Web MIDI 與可開關力度、房間聊天室與合奏同步",
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "setup:soundfont": "node scripts/download-soundfont.mjs",
+    "dev": "concurrently -n server,client -c cyan,yellow \"npm run dev -w @muse-sync/server\" \"npm run dev -w @muse-sync/client\"",
+    "build:shared": "npm run build -w @muse-sync/shared",
+    "build:client": "npm run build -w @muse-sync/client",
+    "build:server": "npm run build -w @muse-sync/server",
+    "build": "npm run build:shared && npm run build:client && npm run build:server",
+    "start": "node server/dist/index.js",
+    "test": "npm run test -w @muse-sync/server",
+    "typecheck": "npm run typecheck -w @muse-sync/shared && npm run typecheck -w @muse-sync/server && npm run typecheck -w @muse-sync/client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
