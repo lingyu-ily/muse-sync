@@ -205,7 +205,13 @@ export type ServerMessage =
       triggeredBy: string;
       reason: RoomSoundFontPushReason;
     }
-  | { type: 'sync:pong'; clientTime: number; serverTime: number };
+  | { type: 'sync:pong'; clientTime: number; serverTime: number }
+  | { type: 'server:hello'; serverInstanceId: string; serverTime: number }
+  | {
+      type: 'server:shutdown';
+      reason: 'restarting' | 'shutdown';
+      message: string;
+    };
 
 export const ENSEMBLE_CALLOUTS = [
   '準備好了！',

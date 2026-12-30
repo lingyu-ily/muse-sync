@@ -19,6 +19,7 @@ const PORT = Number(process.env.SERVER_PORT || process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS || 100);
 const DEFAULT_MAX_PLAYERS = Number(process.env.DEFAULT_MAX_PLAYERS || 8);
+const SERVER_INSTANCE_ID = crypto.randomUUID();
 
 const soundfontsDir = path.resolve(__dirname, '../public/soundfonts');
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
@@ -53,6 +54,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     name: 'Muse-Sync',
+    serverInstanceId: SERVER_INSTANCE_ID,
     uptimeSec: Math.round(process.uptime()),
     hasDefaultSoundfont,
     soundfonts,
@@ -91,7 +93,7 @@ app.get('/api/soundfonts/:id/status', (req, res) => {
 });
 
 app.get('/api/rooms', (_req, res) => {
-  res.json({ rooms: roomManager.listPublicRooms() });
+  res.json({ rooms: roomManager.listPublicRooms(), serverInstanceId: SERVER_INSTANCE_ID });
 });
 
 app.post('/api/rooms', (req, res) => {
@@ -361,7 +363,9 @@ if (fs.existsSync(clientDistDir)) {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager);
+const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager, {
+  serverInstanceId: SERVER_INSTANCE_ID,
+});
 broadcastRef = (code, msg) => {
   wsHandle.broadcastToRoom(code, msg);
 };
@@ -370,14 +374,29 @@ server.listen(PORT, HOST, () => {
   console.log(`Muse-Sync server listening on http://${HOST}:${PORT} (WS: /ws)`);
 });
 
+let shuttingDown = false;
 function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[Muse-Sync] Received ${signal}, shutting down...`);
-  wsHandle.stop();
   roomManager.stopCleanupLoop();
-  wss.close();
-  server.close(() => {
+  wsHandle.shutdown('restarting', '伺服器正在重新啟動，連線即將中斷...');
+
+  const forceExitTimer = setTimeout(() => {
+    server.closeAllConnections?.();
     process.exit(0);
-  });
+  }, 1500);
+  forceExitTimer.unref();
+
+  // Allow WebSocket shutdown notification and close frame 1012 to flush to clients
+  setTimeout(() => {
+    wss.close();
+    server.close(() => {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    });
+    server.closeIdleConnections?.();
+  }, 120);
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));

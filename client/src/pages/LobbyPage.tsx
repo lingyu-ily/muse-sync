@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { getInstrument, type FfxivInstrumentId, type RoomSummary } from '@muse-sync/shared';
-import { ArrowRight, Lock, Music, Plus, RefreshCw, Users, X } from 'lucide-react';
+import { ArrowRight, Lock, Music, Plus, RefreshCw, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { ConnectionBanner } from '../components/ConnectionBanner.js';
+import { MuseWsClient, type WsConnectionState } from '../net/wsClient.js';
 
 interface LobbyPageProps {
   nickname: string;
@@ -26,20 +28,109 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
   const [pwPromptRoom, setPwPromptRoom] = useState<RoomSummary | null>(null);
   const [pwInput, setPwInput] = useState('');
 
+  // Passive server connection monitor (detects disconnects & server restarts in real time)
+  const wsRef = useRef<MuseWsClient | null>(null);
+  const prevStatusRef = useRef<WsConnectionState['status']>('connecting');
+  const hadDisconnectedRef = useRef(false);
+  const lastHttpInstanceIdRef = useRef<string | null>(null);
+  const recoveryToastTimerRef = useRef<number | null>(null);
+  const [connState, setConnState] = useState<WsConnectionState>({
+    status: 'connecting',
+    hasConnectedOnce: false,
+    reason: 'none',
+    reasonMessage: null,
+    reconnectAttempt: 0,
+    nextRetryAt: null,
+    serverInstanceId: null,
+    serverRestarted: false,
+    disconnectedAt: null,
+  });
+  const [httpUnavailable, setHttpUnavailable] = useState(false);
+  const [recoveryToast, setRecoveryToast] = useState<string | null>(null);
+
+  const showRecoveryToast = useCallback((message: string) => {
+    setRecoveryToast(message);
+    if (recoveryToastTimerRef.current !== null) {
+      window.clearTimeout(recoveryToastTimerRef.current);
+    }
+    recoveryToastTimerRef.current = window.setTimeout(() => {
+      setRecoveryToast(null);
+      recoveryToastTimerRef.current = null;
+    }, 6000);
+  }, []);
+
   const fetchRooms = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch('/api/rooms');
       if (res.ok) {
-        const data = (await res.json()) as { rooms: RoomSummary[] };
+        const data = (await res.json()) as { rooms: RoomSummary[]; serverInstanceId?: string };
         setRooms(data.rooms ?? []);
+        setHttpUnavailable(false);
+        if (data.serverInstanceId) {
+          if (
+            lastHttpInstanceIdRef.current &&
+            lastHttpInstanceIdRef.current !== data.serverInstanceId
+          ) {
+            showRecoveryToast('伺服器已重新啟動並恢復連線，房間列表已更新');
+          }
+          lastHttpInstanceIdRef.current = data.serverInstanceId;
+        }
+      } else {
+        setHttpUnavailable(true);
       }
     } catch {
-      // ignore transient network errors
+      setHttpUnavailable(true);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [showRecoveryToast]);
+
+  useEffect(() => {
+    const client = new MuseWsClient();
+    wsRef.current = client;
+    prevStatusRef.current = 'connecting';
+    hadDisconnectedRef.current = false;
+
+    const unsubState = client.onConnectionStateChange((next) => {
+      const prevStatus = prevStatusRef.current;
+      prevStatusRef.current = next.status;
+      setConnState(next);
+
+      if (prevStatus === 'connected' && next.status !== 'connected' && next.reason !== 'manual') {
+        hadDisconnectedRef.current = true;
+      }
+    });
+
+    const unsubMsg = client.onMessage((msg) => {
+      if (msg.type !== 'server:hello') return;
+      const latest = client.getConnectionState();
+      if (latest.serverRestarted) {
+        hadDisconnectedRef.current = false;
+        lastHttpInstanceIdRef.current = msg.serverInstanceId;
+        client.clearServerRestarted();
+        showRecoveryToast('伺服器已重新啟動並恢復連線，房間列表已更新');
+        void fetchRooms();
+      } else if (hadDisconnectedRef.current) {
+        hadDisconnectedRef.current = false;
+        showRecoveryToast('已重新連線至伺服器');
+        void fetchRooms();
+      }
+    });
+
+    client.connect();
+
+    return () => {
+      unsubState();
+      unsubMsg();
+      client.disconnect();
+      wsRef.current = null;
+      if (recoveryToastTimerRef.current !== null) {
+        window.clearTimeout(recoveryToastTimerRef.current);
+        recoveryToastTimerRef.current = null;
+      }
+    };
+  }, [fetchRooms, showRecoveryToast]);
 
   useEffect(() => {
     void fetchRooms();
@@ -132,6 +223,46 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
           </div>
 
           <div className="flex items-center gap-3">
+            <span
+              className={`hidden items-center gap-1 text-xs sm:flex ${
+                connState.status === 'connected' && !httpUnavailable
+                  ? 'text-emerald-400'
+                  : connState.reason === 'server_restarting'
+                    ? 'text-amber-300'
+                    : connState.status === 'connecting' &&
+                        !connState.hasConnectedOnce &&
+                        connState.reconnectAttempt === 0 &&
+                        !httpUnavailable
+                      ? 'text-amber-400'
+                      : 'text-red-400'
+              }`}
+            >
+              {connState.status === 'connected' && !httpUnavailable ? (
+                <>
+                  <Wifi className="h-3.5 w-3.5" />
+                  <span>伺服器已連線</span>
+                </>
+              ) : connState.reason === 'server_restarting' ? (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>伺服器重啟中</span>
+                </>
+              ) : connState.status === 'connecting' &&
+                !connState.hasConnectedOnce &&
+                connState.reconnectAttempt === 0 &&
+                !httpUnavailable ? (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>連線中...</span>
+                </>
+              ) : (
+                <>
+                  <WifiOff className="h-3.5 w-3.5" />
+                  <span>{connState.reason === 'network_offline' ? '網路離線' : '連線中斷'}</span>
+                </>
+              )}
+            </span>
+
             <label className="hidden text-sm text-eorzea-muted md:inline" htmlFor="lobby-nickname">
               演奏者暱稱
             </label>
@@ -147,6 +278,16 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
           </div>
         </div>
       </header>
+
+      <ConnectionBanner
+        connectionState={connState}
+        context="lobby"
+        httpUnavailable={httpUnavailable}
+        onReconnectNow={() => {
+          wsRef.current?.reconnectNow();
+          void fetchRooms();
+        }}
+      />
 
       <main className="mx-auto max-w-6xl px-5 py-8">
         {/* Direct action strip: Join by code + Create room */}
@@ -444,6 +585,24 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
               </div>
             </form>
           </div>
+        </div>
+      )}
+      {/* Server Restarted / Reconnected Toast */}
+      {recoveryToast && (
+        <div
+          role="status"
+          className="fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border border-emerald-500/60 bg-eorzea-surface/95 px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm"
+        >
+          <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
+          <span className="leading-snug">{recoveryToast}</span>
+          <button
+            type="button"
+            aria-label="關閉連線通知"
+            onClick={() => setRecoveryToast(null)}
+            className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
     </div>

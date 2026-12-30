@@ -21,6 +21,7 @@ import {
   type VelocityConfig,
 } from '@muse-sync/shared';
 import {
+  AlertTriangle,
   Check,
   CheckSquare,
   ChevronDown,
@@ -33,6 +34,7 @@ import {
   LogOut,
   MessageSquare,
   Play,
+  Plus,
   Radio,
   RefreshCw,
   Sparkles,
@@ -41,6 +43,7 @@ import {
   Users,
   Volume2,
   Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { audioEngine, type MemberMixerState, type SoundFontInfo } from '../audio/audioEngine.js';
@@ -53,6 +56,7 @@ import {
 } from '../audio/chatNotificationSound.js';
 import { triggerDownload, type RecordingFormat } from '../audio/recorder.js';
 import { ChatPanel } from '../components/ChatPanel.js';
+import { ConnectionBanner } from '../components/ConnectionBanner.js';
 import { InputControls } from '../components/InputControls.js';
 import { InstrumentPicker } from '../components/InstrumentPicker.js';
 import { MemberMixer } from '../components/MemberMixer.js';
@@ -62,7 +66,11 @@ import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
 import { ScoreWorkspace } from '../components/score/ScoreWorkspace.js';
 import { mapKeyToMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
 import { WebMidiManager, type MidiDeviceInfo } from '../input/midiManager.js';
-import { MuseWsClient, type WsConnectionStatus } from '../net/wsClient.js';
+import {
+  MuseWsClient,
+  type WsConnectionState,
+  type WsConnectionStatus,
+} from '../net/wsClient.js';
 import type { FollowVisualSnapshot, KeyGuideInfo } from '../score/followEngine.js';
 
 interface RoomPageProps {
@@ -70,6 +78,17 @@ interface RoomPageProps {
   nickname: string;
   initialPassword?: string;
   onLeave: () => void;
+  onEnterRoom: (code: string, password?: string) => void;
+}
+
+interface RoomClosedNotice {
+  reason: 'server_restarted' | 'room_not_found' | 'room_locked' | 'room_full';
+  message: string;
+}
+
+interface RoomToastNotice {
+  message: string;
+  variant: 'gold' | 'emerald' | 'amber';
 }
 
 const PREFS_KEY = 'muse-sync-prefs-v1';
@@ -99,13 +118,27 @@ function formatDuration(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomPageProps) {
+export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnterRoom }: RoomPageProps) {
   const prefs = useRef<StoredPrefs>(loadPrefs()).current;
 
   // Connection & Room state
   const wsRef = useRef<MuseWsClient | null>(null);
   const midiRef = useRef<WebMidiManager | null>(null);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
+  const [connState, setConnState] = useState<WsConnectionState>({
+    status: 'connecting',
+    hasConnectedOnce: false,
+    reason: 'none',
+    reasonMessage: null,
+    reconnectAttempt: 0,
+    nextRetryAt: null,
+    serverInstanceId: null,
+    serverRestarted: false,
+    disconnectedAt: null,
+  });
+  const [roomClosedNotice, setRoomClosedNotice] = useState<RoomClosedNotice | null>(null);
+  const [recreatingRoom, setRecreatingRoom] = useState(false);
+  const [recreateError, setRecreateError] = useState<string | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [needPassword, setNeedPassword] = useState(false);
   const [passwordDraft, setPasswordDraft] = useState(initialPassword ?? '');
@@ -151,7 +184,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const [sfInfo, setSfInfo] = useState<SoundFontInfo>(audioEngine.getStatus());
   const [roomSoundFont, setRoomSoundFont] = useState<RoomSoundFontState | null>(null);
   const [syncingToHost, setSyncingToHost] = useState(false);
-  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [syncToast, setSyncToast] = useState<RoomToastNotice | null>(null);
   const [headerForcePushed, setHeaderForcePushed] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [masterVolume, setMasterVolume] = useState(85);
@@ -206,6 +239,12 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   const heldKeyToNoteRef = useRef<Map<string, number>>(new Map());
   const activeNotesByMemberRef = useRef<Map<string, Set<number>>>(new Map());
   const isHostRef = useRef(false);
+  const settingsRef = useRef<RoomSettings | null>(null);
+  const verifiedPasswordRef = useRef<string | undefined>(initialPassword);
+  const roleRef = useRef<MemberRole>('performer');
+  const prevWsStatusRef = useRef<WsConnectionStatus>('connecting');
+  const hadDisconnectedInRoomRef = useRef(false);
+  const sawServerRestartInRoomRef = useRef(false);
   const syncToastTimerRef = useRef<number | null>(null);
   const headerForceTimerRef = useRef<number | null>(null);
   const lastReportedSfRef = useRef<{
@@ -221,6 +260,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   selfIdRef.current = selfId;
   membersRef.current = members;
   isHostRef.current = isHost;
+  settingsRef.current = settings;
+  if (selfMember) {
+    roleRef.current = selfMember.role;
+  }
   instrumentRef.current = instrument;
   ffxivRangeRef.current = ffxivRangeMode;
   sustainReleaseRef.current = sustainRelease;
@@ -301,16 +344,19 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     setAudioUnlocked(true);
   }, []);
 
-  const showSyncToast = useCallback((message: string) => {
-    setSyncToast(message);
-    if (syncToastTimerRef.current !== null) {
-      window.clearTimeout(syncToastTimerRef.current);
-    }
-    syncToastTimerRef.current = window.setTimeout(() => {
-      setSyncToast(null);
-      syncToastTimerRef.current = null;
-    }, 4200);
-  }, []);
+  const showSyncToast = useCallback(
+    (message: string, variant: RoomToastNotice['variant'] = 'gold') => {
+      setSyncToast({ message, variant });
+      if (syncToastTimerRef.current !== null) {
+        window.clearTimeout(syncToastTimerRef.current);
+      }
+      syncToastTimerRef.current = window.setTimeout(() => {
+        setSyncToast(null);
+        syncToastTimerRef.current = null;
+      }, 4200);
+    },
+    []
+  );
 
   const applyHostSoundFontLocally = useCallback(
     async (target: RoomSoundFontState, noticePrefix?: string) => {
@@ -508,6 +554,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   // Connect WebSocket and join room
   const joinWithPassword = useCallback(
     (pw?: string) => {
+      verifiedPasswordRef.current = pw;
       setJoinError(null);
       setNeedPassword(false);
       wsRef.current?.send({
@@ -517,7 +564,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         password: pw,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
-        role: 'performer',
+        role: roleRef.current,
       });
     },
     [nickname, roomCode]
@@ -526,11 +573,51 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
   useEffect(() => {
     const client = new MuseWsClient();
     wsRef.current = client;
+    prevWsStatusRef.current = 'connecting';
+    hadDisconnectedInRoomRef.current = false;
+    sawServerRestartInRoomRef.current = false;
 
-    const unsubStatus = client.onStatusChange(setWsStatus);
+    const unsubConnState = client.onConnectionStateChange((next) => {
+      const prevStatus = prevWsStatusRef.current;
+      prevWsStatusRef.current = next.status;
+
+      setConnState(next);
+      setWsStatus(next.status);
+
+      if (next.reason === 'server_restarting' || next.serverRestarted) {
+        sawServerRestartInRoomRef.current = true;
+      }
+
+      if (prevStatus === 'connected' && next.status !== 'connected' && next.reason !== 'manual') {
+        if (settingsRef.current) {
+          hadDisconnectedInRoomRef.current = true;
+        }
+        // Silence remote members so no sustained notes drone while disconnected
+        let clearedRemote = false;
+        for (const m of membersRef.current) {
+          if (m.id !== selfIdRef.current) {
+            audioEngine.allNotesOff(m.id);
+            if (activeNotesByMemberRef.current.delete(m.id)) {
+              clearedRemote = true;
+            }
+          }
+        }
+        if (clearedRemote) {
+          rebuildActiveNotesVisual();
+        }
+      }
+    });
+
     const unsubMsg = client.onMessage((msg) => {
       switch (msg.type) {
         case 'room:state': {
+          const wasDisconnected = hadDisconnectedInRoomRef.current;
+          hadDisconnectedInRoomRef.current = false;
+          sawServerRestartInRoomRef.current = false;
+          client.clearServerRestarted();
+
+          setRoomClosedNotice(null);
+          setRecreateError(null);
           setJoinError(null);
           setNeedPassword(false);
           setSelfId(msg.state.selfId);
@@ -563,6 +650,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
               );
             }
           }
+          if (wasDisconnected) {
+            showSyncToast('已重新連線至合奏房間', 'emerald');
+          }
           break;
         }
         case 'room:settings_updated': {
@@ -574,7 +664,29 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             setNeedPassword(true);
             setJoinError(msg.message);
           } else if (msg.code === 'SOUNDFONT_ERROR') {
-            showSyncToast(msg.message);
+            showSyncToast(msg.message, 'amber');
+          } else if (
+            settingsRef.current &&
+            (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'ROOM_LOCKED' || msg.code === 'ROOM_FULL')
+          ) {
+            const isServerRestart =
+              client.getConnectionState().serverRestarted || sawServerRestartInRoomRef.current;
+            hadDisconnectedInRoomRef.current = false;
+            client.clearServerRestarted();
+            audioEngine.allNotesOff();
+            activeNotesByMemberRef.current.clear();
+            rebuildActiveNotesVisual();
+            setRoomClosedNotice({
+              reason:
+                msg.code === 'ROOM_NOT_FOUND'
+                  ? isServerRestart
+                    ? 'server_restarted'
+                    : 'room_not_found'
+                  : msg.code === 'ROOM_LOCKED'
+                    ? 'room_locked'
+                    : 'room_full',
+              message: msg.message,
+            });
           } else {
             setJoinError(msg.message);
           }
@@ -736,15 +848,15 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         type: 'room:join',
         code: roomCode,
         nickname,
-        password: initialPassword,
+        password: verifiedPasswordRef.current,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
-        role: 'performer',
+        role: roleRef.current,
       });
     });
 
     return () => {
-      unsubStatus();
+      unsubConnState();
       unsubMsg();
       client.send({ type: 'room:leave' });
       client.disconnect();
@@ -1170,6 +1282,35 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
     await applyHostSoundFontLocally(roomSoundFont, '已同步房主音色：');
   }, [applyHostSoundFontLocally, roomSoundFont]);
 
+  const handleRecreateRoom = useCallback(async () => {
+    if (!settings || recreatingRoom) return;
+    setRecreatingRoom(true);
+    setRecreateError(null);
+    try {
+      const pw = verifiedPasswordRef.current?.trim() || undefined;
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: settings.name,
+          isPublic: settings.isPublic,
+          password: pw,
+          maxPlayers: settings.maxPlayers,
+        }),
+      });
+      const data = (await res.json()) as { room?: { code: string }; message?: string };
+      if (!res.ok || !data.room) {
+        setRecreateError(data.message ?? '建立新房間失敗，請返回合奏大廳重試。');
+        return;
+      }
+      onEnterRoom(data.room.code, pw);
+    } catch {
+      setRecreateError('無法連線至伺服器，請稍後再試或返回大廳。');
+    } finally {
+      setRecreatingRoom(false);
+    }
+  }, [onEnterRoom, recreatingRoom, settings]);
+
   const hostHasSyncableSf = Boolean(
     roomSoundFont?.soundfontId &&
       (roomSoundFont.source === 'catalog' || roomSoundFont.source === 'server-local')
@@ -1253,12 +1394,37 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
             {copiedLink ? '已複製連結' : roomCode}
           </button>
           <span
-            className={`hidden items-center gap-1 text-xs tabular-nums md:flex ${
-              wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'
+            className={`flex shrink-0 items-center gap-1 text-xs tabular-nums ${
+              wsStatus === 'connected'
+                ? 'text-emerald-400'
+                : connState.reason === 'server_restarting'
+                  ? 'text-amber-300'
+                  : wsStatus === 'connecting' && !connState.hasConnectedOnce && connState.reconnectAttempt === 0
+                    ? 'text-amber-400'
+                    : 'text-red-400'
             }`}
           >
-            <Wifi className="h-3.5 w-3.5" />
-            {wsStatus === 'connected' ? `${selfMember?.pingMs ?? 0} ms` : '連線中...'}
+            {wsStatus === 'connected' ? (
+              <>
+                <Wifi className="h-3.5 w-3.5" />
+                <span>{selfMember?.pingMs ?? 0} ms</span>
+              </>
+            ) : connState.reason === 'server_restarting' ? (
+              <>
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                <span>伺服器重啟中</span>
+              </>
+            ) : wsStatus === 'connecting' && !connState.hasConnectedOnce && connState.reconnectAttempt === 0 ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>連線中...</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="h-3.5 w-3.5" />
+                <span>{connState.reason === 'network_offline' ? '網路離線' : '已斷線'}</span>
+              </>
+            )}
           </span>
         </div>
 
@@ -1473,6 +1639,16 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
           </button>
         </div>
       </header>
+
+      {/* Live Disconnect / Server Restarting Alert Banner */}
+      {!roomClosedNotice && (
+        <ConnectionBanner
+          connectionState={connState}
+          context="room"
+          onReconnectNow={() => wsRef.current?.reconnectNow()}
+          onLeaveRoom={onLeave}
+        />
+      )}
 
       {/* Ensemble Sync Command Bar (Ready Check / Count-in / Shared Metronome) */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-eorzea-border/70 bg-eorzea-bg/90 px-4 py-1.5 text-xs">
@@ -1807,17 +1983,116 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave }: RoomP
         onSyncToHost={handleSyncToHost}
       />
 
-      {/* Non-intrusive SoundFont Sync Toast */}
+      {/* Blocking Modal when Server Restarted or Room Closed after Reconnect */}
+      {roomClosedNotice && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-lg border border-eorzea-gold/60 bg-eorzea-surface p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div
+                className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-md border ${
+                  roomClosedNotice.reason === 'server_restarted'
+                    ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                    : 'border-red-500/50 bg-red-500/15 text-red-300'
+                }`}
+              >
+                {roomClosedNotice.reason === 'server_restarted' ? (
+                  <RefreshCw className="h-5 w-5" />
+                ) : (
+                  <AlertTriangle className="h-5 w-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-lg font-bold text-eorzea-goldBright">
+                  {roomClosedNotice.reason === 'server_restarted'
+                    ? '伺服器已重新啟動'
+                    : roomClosedNotice.reason === 'room_not_found'
+                      ? '合奏房間已關閉'
+                      : '無法重新加入房間'}
+                </h2>
+                <p className="mt-1.5 text-sm leading-relaxed text-eorzea-ivory/90">
+                  {roomClosedNotice.reason === 'server_restarted'
+                    ? `伺服器已完成重新啟動，原本的合奏房間「${settings?.name ?? roomCode}」（#${roomCode}）因重啟已關閉。`
+                    : roomClosedNotice.reason === 'room_not_found'
+                      ? `已重新連上伺服器，但原本的合奏房間「${settings?.name ?? roomCode}」（#${roomCode}）已不存在或已關閉。`
+                      : roomClosedNotice.message}
+                </p>
+                <p className="mt-2 text-xs leading-relaxed text-eorzea-muted">
+                  {roomClosedNotice.reason === 'server_restarted' && isHost
+                    ? '你是原房間的房主，可以直接以原本的設定建立新房間（將產生新的房間代碼），或先返回合奏大廳。'
+                    : '請返回合奏大廳，等待房主重新開設房間或加入其他合奏房間。'}
+                </p>
+              </div>
+            </div>
+
+            {recreateError && (
+              <div className="mt-4 rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {recreateError}
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={onLeave}
+                className={`flex items-center justify-center gap-1.5 rounded px-4 py-2 text-sm font-semibold transition-colors duration-150 ${
+                  roomClosedNotice.reason === 'server_restarted' && isHost
+                    ? 'border border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold/60'
+                    : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                }`}
+              >
+                <LogOut className="h-4 w-4" />
+                返回合奏大廳
+              </button>
+
+              {roomClosedNotice.reason === 'server_restarted' && isHost && (
+                <button
+                  type="button"
+                  disabled={recreatingRoom}
+                  onClick={() => void handleRecreateRoom()}
+                  className="flex items-center justify-center gap-1.5 rounded bg-eorzea-gold px-4 py-2 text-sm font-semibold text-eorzea-bg transition-colors duration-150 hover:bg-eorzea-goldBright disabled:opacity-50"
+                >
+                  {recreatingRoom ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Plus className="h-4 w-4 stroke-[2.5]" />
+                  )}
+                  {recreatingRoom ? '建立中...' : '以原設定建立新房間'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Non-intrusive Status & SoundFont Sync Toast */}
       {syncToast && (
         <div
           role="status"
-          className="fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border border-eorzea-gold/60 bg-eorzea-surface/95 px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm"
+          className={`fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm ${
+            syncToast.variant === 'emerald'
+              ? 'border-emerald-500/60 bg-eorzea-surface/95'
+              : syncToast.variant === 'amber'
+                ? 'border-amber-500/60 bg-eorzea-surface/95'
+                : 'border-eorzea-gold/60 bg-eorzea-surface/95'
+          }`}
         >
-          <Radio className="h-4 w-4 shrink-0 text-eorzea-goldBright" />
-          <span className="leading-snug">{syncToast}</span>
+          {syncToast.variant === 'emerald' ? (
+            <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
+          ) : (
+            <Radio
+              className={`h-4 w-4 shrink-0 ${
+                syncToast.variant === 'amber' ? 'text-amber-300' : 'text-eorzea-goldBright'
+              }`}
+            />
+          )}
+          <span className="leading-snug">{syncToast.message}</span>
           <button
             type="button"
-            aria-label="關閉同步通知"
+            aria-label="關閉通知"
             onClick={() => setSyncToast(null)}
             className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
           >

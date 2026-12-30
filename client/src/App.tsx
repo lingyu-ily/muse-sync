@@ -54,10 +54,12 @@ export function App() {
   if (activeRoomCode) {
     return (
       <RoomPage
+        key={activeRoomCode}
         roomCode={activeRoomCode}
         nickname={nickname.trim() || '光之吟遊詩人'}
         initialPassword={roomPassword}
         onLeave={leaveRoom}
+        onEnterRoom={enterRoom}
       />
     );
   }

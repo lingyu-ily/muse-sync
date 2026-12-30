@@ -17,17 +17,25 @@ interface ClientContext {
   isAlive: boolean;
 }
 
+export interface WsHandlerOptions {
+  serverInstanceId?: string;
+}
+
 export interface WsHandlerHandle {
   stop: () => void;
+  shutdown: (reason?: 'restarting' | 'shutdown', message?: string) => void;
   broadcastToRoom: (code: string, msg: ServerMessage, excludeId?: string) => void;
 }
 
 export function attachWebSocketHandler(
   wss: WebSocketServer,
   roomManager: RoomManager,
-  soundFontManager?: SoundFontManager
+  soundFontManager?: SoundFontManager,
+  options?: WsHandlerOptions
 ): WsHandlerHandle {
   const clients = new Map<string, ClientContext>();
+  const serverInstanceId = options?.serverInstanceId ?? crypto.randomUUID();
+  let isShuttingDown = false;
 
   const normalizeServerSoundFont = (
     soundfontId: string | null | undefined,
@@ -116,6 +124,15 @@ export function attachWebSocketHandler(
   };
 
   wss.on('connection', (ws) => {
+    if (isShuttingDown) {
+      try {
+        ws.close(1012, 'Server restarting');
+      } catch {
+        ws.terminate();
+      }
+      return;
+    }
+
     const ctx: ClientContext = {
       id: crypto.randomUUID(),
       ws,
@@ -125,6 +142,12 @@ export function attachWebSocketHandler(
       isAlive: true,
     };
     clients.set(ctx.id, ctx);
+
+    send(ws, {
+      type: 'server:hello',
+      serverInstanceId,
+      serverTime: Date.now(),
+    });
 
     ws.on('pong', () => {
       ctx.isAlive = true;
@@ -609,12 +632,16 @@ export function attachWebSocketHandler(
     });
 
     ws.on('close', () => {
-      leaveCurrentRoom(ctx);
+      if (!isShuttingDown) {
+        leaveCurrentRoom(ctx);
+      }
       clients.delete(ctx.id);
     });
 
     ws.on('error', () => {
-      leaveCurrentRoom(ctx);
+      if (!isShuttingDown) {
+        leaveCurrentRoom(ctx);
+      }
       clients.delete(ctx.id);
     });
   });
@@ -655,10 +682,34 @@ export function attachWebSocketHandler(
   }, 5_000);
   heartbeatInterval.unref();
 
+  const shutdown = (
+    reason: 'restarting' | 'shutdown' = 'restarting',
+    message = '伺服器正在重新啟動，連線即將中斷...'
+  ): void => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    clearInterval(heartbeatInterval);
+
+    const closeReason = reason === 'restarting' ? 'Server restarting' : 'Server shutting down';
+    for (const ctx of clients.values()) {
+      if (ctx.ws.readyState === ctx.ws.OPEN) {
+        try {
+          send(ctx.ws, { type: 'server:shutdown', reason, message });
+          ctx.ws.close(1012, closeReason);
+        } catch {
+          ctx.ws.terminate();
+        }
+      } else if (ctx.ws.readyState === ctx.ws.CONNECTING) {
+        ctx.ws.terminate();
+      }
+    }
+  };
+
   return {
     stop: () => {
       clearInterval(heartbeatInterval);
     },
+    shutdown,
     broadcastToRoom,
   };
 }
