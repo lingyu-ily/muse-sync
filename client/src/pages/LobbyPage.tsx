@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { getInstrument, type FfxivInstrumentId, type RoomSummary } from '@muse-sync/shared';
 import { ArrowRight, Keyboard, Lock, Music, Plus, RefreshCw, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { BrandLogo } from '../components/BrandLogo.js';
 import { ConnectionBanner } from '../components/ConnectionBanner.js';
 import { KeybindingModal } from '../components/KeybindingModal.js';
 import {
@@ -222,11 +223,9 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
     <div className="min-h-screen text-eorzea-ivory">
       {/* Compact single-line masthead */}
       <header className="border-b border-eorzea-border/70 bg-eorzea-bg/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-2.5">
           <div className="flex shrink-0 items-center gap-2.5 sm:gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-eorzea-gold/60 bg-eorzea-gold/10 text-eorzea-goldBright">
-              <Music className="h-5 w-5" />
-            </div>
+            <BrandLogo size="md" />
             <div>
               <span className="whitespace-nowrap font-display text-lg font-bold tracking-wide text-eorzea-goldBright sm:text-xl">
                 Muse-Sync

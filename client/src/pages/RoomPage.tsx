@@ -62,6 +62,7 @@ import {
   type ChatSoundPresetId,
 } from '../audio/chatNotificationSound.js';
 import { triggerDownload, type RecordingFormat } from '../audio/recorder.js';
+import { BrandLogo } from '../components/BrandLogo.js';
 import { ChatPanel } from '../components/ChatPanel.js';
 import { ConnectionBanner } from '../components/ConnectionBanner.js';
 import { InputControls } from '../components/InputControls.js';
@@ -1551,10 +1552,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     <div className="flex min-h-screen flex-col bg-eorzea-bg text-eorzea-ivory lg:h-screen lg:overflow-hidden">
       {/* Top Compact Room Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-surface/95 px-4 py-2">
-        <div className="flex min-w-0 items-center gap-3">
-          <span className="font-display text-base font-bold tracking-wide text-eorzea-goldBright">
-            Muse-Sync
-          </span>
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+          <div className="flex shrink-0 items-center gap-2">
+            <BrandLogo size="sm" />
+            <span className="whitespace-nowrap font-display text-base font-bold tracking-wide text-eorzea-goldBright">
+              Muse-Sync
+            </span>
+          </div>
           <span className="text-eorzea-border">|</span>
           <h1 className="truncate text-sm font-semibold text-eorzea-ivory">
             {settings?.name ?? `房間 ${roomCode}`}
