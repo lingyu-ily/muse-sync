@@ -1,78 +1,142 @@
-import type { FfxivInstrumentId, ParsedScore, ScoreNote } from '@muse-sync/shared';
+import {
+  applyRangeLimit,
+  expandInstrumentNotes,
+  getInstrument,
+  type FfxivInstrumentId,
+  type ParsedScore,
+  type ScoreNote,
+} from '@muse-sync/shared';
 import { audioEngine } from '../audio/audioEngine.js';
+
+export type ScoreAudioMode = 'off' | 'unselected' | 'all';
 
 interface ScheduledAccNote {
   trackId: string;
   gmProgram: number;
   isDrum: boolean;
-  suggestedInstrument: FfxivInstrumentId;
+  fallbackInstrument: FfxivInstrumentId;
   note: ScoreNote;
+  soundingMidis: number[];
+  velocityScale: number;
   endMs: number;
 }
 
+interface ActiveAccNote {
+  trackId: string;
+  midi: number;
+  endMs: number;
+}
+
+export interface AccompanimentLoadParams {
+  score: ParsedScore | null;
+  playerSelectedTrackIds: string[];
+  selfInstrument: FfxivInstrumentId;
+  ffxivRangeMode: boolean;
+}
+
 /**
- * Plays unselected score tracks locally through MuseAudioEngine's isolated accompaniment channels.
+ * Plays score tracks locally through MuseAudioEngine's isolated accompaniment channels.
  * Strictly local-only (never broadcasts over WebSocket).
+ *
+ * Modes:
+ * - 'off': silent
+ * - 'unselected': plays only unselected tracks using original MIDI instruments & pitches
+ * - 'all': plays all tracks in continuous playback; unselected tracks use original MIDI
+ *          instruments & pitches, while selected tracks use the player's FFXIV instrument
+ *          (with expansion and optional FFXIV 3-octave folding when ffxivRangeMode is active)
+ *
+ * Note: Wait-mode step audition (`auditionAt`) always previews unselected tracks only so it
+ * never spoils or doubles the player's own melody input.
  */
 export class AccompanimentPlayer {
   private score: ParsedScore | null = null;
-  private notes: ScheduledAccNote[] = [];
-  private activeNotes = new Map<string, { trackId: string; midi: number; endMs: number }>();
+  private unselectedNotes: ScheduledAccNote[] = [];
+  private allNotes: ScheduledAccNote[] = [];
+  private activeNotes = new Map<string, ActiveAccNote>();
+  private auditionTimers: number[] = [];
   private lastPosMs = -1;
-  private enabled = true;
+  private mode: ScoreAudioMode = 'unselected';
   private volume = 0.65;
 
-  setConfig(enabled: boolean, volume: number): void {
-    this.enabled = enabled;
+  setConfig(mode: ScoreAudioMode, volume: number): void {
+    const modeChanged = this.mode !== mode;
+    this.mode = mode;
     this.volume = volume;
     audioEngine.setAccompanimentVolume(volume);
-    audioEngine.setAccompanimentMuted(!enabled);
-    if (!enabled) {
+    audioEngine.setAccompanimentMuted(mode === 'off');
+    if (mode === 'off' || modeChanged) {
       this.stopAll();
     }
   }
 
-  load(score: ParsedScore | null, playerSelectedTrackIds: string[]): void {
+  load(params: AccompanimentLoadParams): void {
+    const { score, playerSelectedTrackIds, selfInstrument, ffxivRangeMode } = params;
     this.stopAll();
     this.score = score;
     this.lastPosMs = -1;
-    this.notes = [];
+    this.unselectedNotes = [];
+    this.allNotes = [];
 
     if (!score) return;
     const playerSet = new Set(playerSelectedTrackIds);
-    const list: ScheduledAccNote[] = [];
+    const selfInst = getInstrument(selfInstrument);
+    const unselectedList: ScheduledAccNote[] = [];
+    const allList: ScheduledAccNote[] = [];
 
     for (const track of score.tracks) {
-      // Only play tracks the local user is NOT playing themselves
-      if (playerSet.has(track.id)) continue;
+      const isSelected = playerSet.has(track.id);
       for (const n of track.notes) {
         if (n.tieEnd && !n.tieStart) continue;
-        list.push({
-          trackId: track.id,
-          gmProgram: track.gmProgram,
-          isDrum: track.isDrum,
-          suggestedInstrument: track.suggestedInstrument,
-          note: n,
-          endMs: n.startMs + n.durationMs,
-        });
+
+        if (!isSelected) {
+          const item: ScheduledAccNote = {
+            trackId: track.id,
+            gmProgram: track.gmProgram,
+            isDrum: track.isDrum,
+            fallbackInstrument: track.suggestedInstrument,
+            note: n,
+            soundingMidis: [n.midi],
+            velocityScale: 0.85,
+            endMs: n.startMs + n.durationMs,
+          };
+          unselectedList.push(item);
+          allList.push(item);
+        } else {
+          const effectiveMidi = applyRangeLimit(n.midi, ffxivRangeMode, 'fold') ?? n.midi;
+          const soundingMidis = expandInstrumentNotes(selfInst.id, effectiveMidi);
+          allList.push({
+            trackId: track.id,
+            gmProgram: selfInst.gmProgram,
+            isDrum: selfInst.isDrum,
+            fallbackInstrument: selfInst.id,
+            note: n,
+            soundingMidis,
+            velocityScale: 0.92,
+            endMs: n.startMs + n.durationMs,
+          });
+        }
       }
     }
 
-    list.sort((a, b) => a.note.startMs - b.note.startMs);
-    this.notes = list;
+    unselectedList.sort((a, b) => a.note.startMs - b.note.startMs);
+    allList.sort((a, b) => a.note.startMs - b.note.startMs);
+    this.unselectedNotes = unselectedList;
+    this.allNotes = allList;
   }
 
   /**
-   * Called regularly (e.g. from rAF or 20ms scheduler) while score is playing in sync mode.
+   * Called regularly (e.g. from 20ms scheduler) while score is playing in continuous modes
+   * ('sync' or 'local_preview').
    */
   tick(posMs: number, isPlaying: boolean): void {
-    if (!this.enabled || !isPlaying || !this.score || this.notes.length === 0) {
+    const notes = this.mode === 'all' ? this.allNotes : this.unselectedNotes;
+    if (this.mode === 'off' || !isPlaying || !this.score || notes.length === 0) {
       if (this.activeNotes.size > 0) this.stopAll();
       this.lastPosMs = posMs;
       return;
     }
 
-    // Detect seek or loop jump (> 220ms forward jump or any backward jump)
+    // Detect seek or loop jump (> 250ms forward jump or any backward jump)
     if (this.lastPosMs < 0 || posMs < this.lastPosMs - 5 || posMs - this.lastPosMs > 250) {
       this.stopAll();
       this.lastPosMs = Math.max(0, posMs - 12);
@@ -86,17 +150,17 @@ export class AccompanimentPlayer {
       }
     }
 
-    // Trigger notes entering (lastPosMs, posMs]
+    // Trigger notes entering [lastPosMs, posMs]
     const winStart = this.lastPosMs;
     const winEnd = posMs;
 
     // Binary search first note >= winStart
     let lo = 0;
-    let hi = this.notes.length - 1;
-    let startIdx = this.notes.length;
+    let hi = notes.length - 1;
+    let startIdx = notes.length;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (this.notes[mid].note.startMs >= winStart) {
+      if (notes[mid].note.startMs >= winStart) {
         startIdx = mid;
         hi = mid - 1;
       } else {
@@ -104,30 +168,33 @@ export class AccompanimentPlayer {
       }
     }
 
-    for (let i = startIdx; i < this.notes.length; i++) {
-      const item = this.notes[i];
+    for (let i = startIdx; i < notes.length; i++) {
+      const item = notes[i];
       if (item.note.startMs > winEnd) break;
       if (item.note.startMs < winStart) continue;
 
-      const key = `${item.trackId}:${item.note.midi}`;
-      if (this.activeNotes.has(key)) {
-        audioEngine.noteOffAccompaniment(item.trackId, item.note.midi);
+      const vel = Math.max(20, Math.round(item.note.velocity * item.velocityScale));
+      for (const midi of item.soundingMidis) {
+        const key = `${item.trackId}:${midi}`;
+        if (this.activeNotes.has(key)) {
+          audioEngine.noteOffAccompaniment(item.trackId, midi);
+        }
+
+        audioEngine.noteOnAccompaniment(
+          item.trackId,
+          item.gmProgram,
+          item.isDrum,
+          item.fallbackInstrument,
+          midi,
+          vel
+        );
+
+        this.activeNotes.set(key, {
+          trackId: item.trackId,
+          midi,
+          endMs: item.endMs,
+        });
       }
-
-      audioEngine.noteOnAccompaniment(
-        item.trackId,
-        item.gmProgram,
-        item.isDrum,
-        item.suggestedInstrument,
-        item.note.midi,
-        Math.max(20, Math.round(item.note.velocity * 0.85))
-      );
-
-      this.activeNotes.set(key, {
-        trackId: item.trackId,
-        midi: item.note.midi,
-        endMs: item.endMs,
-      });
     }
 
     this.lastPosMs = posMs;
@@ -135,32 +202,45 @@ export class AccompanimentPlayer {
 
   /**
    * Plays a brief accompaniment preview at a given timestamp when stepping forward in Wait Mode.
+   * Always previews unselected tracks only, even if the user selected 'all' mode.
    */
   auditionAt(timeMs: number): void {
-    if (!this.enabled || !this.score || this.notes.length === 0) return;
+    if (this.mode === 'off' || !this.score || this.unselectedNotes.length === 0) return;
     this.stopAll();
     const tol = 35;
-    for (const item of this.notes) {
+    for (const item of this.unselectedNotes) {
       if (item.note.startMs >= timeMs - tol && item.note.startMs <= timeMs + tol) {
-        audioEngine.noteOnAccompaniment(
-          item.trackId,
-          item.gmProgram,
-          item.isDrum,
-          item.suggestedInstrument,
-          item.note.midi,
-          Math.max(20, Math.round(item.note.velocity * 0.78))
-        );
+        const vel = Math.max(20, Math.round(item.note.velocity * 0.78));
+        for (const midi of item.soundingMidis) {
+          audioEngine.noteOnAccompaniment(
+            item.trackId,
+            item.gmProgram,
+            item.isDrum,
+            item.fallbackInstrument,
+            midi,
+            vel
+          );
+        }
         const trackId = item.trackId;
-        const midi = item.note.midi;
+        const midis = item.soundingMidis;
         const dur = Math.min(900, Math.max(180, item.note.durationMs));
-        setTimeout(() => {
-          audioEngine.noteOffAccompaniment(trackId, midi);
+        const timer = window.setTimeout(() => {
+          for (const midi of midis) {
+            audioEngine.noteOffAccompaniment(trackId, midi);
+          }
         }, dur);
+        this.auditionTimers.push(timer);
       }
     }
   }
 
   stopAll(): void {
+    if (this.auditionTimers.length > 0) {
+      for (const timer of this.auditionTimers) {
+        window.clearTimeout(timer);
+      }
+      this.auditionTimers = [];
+    }
     if (this.activeNotes.size > 0) {
       for (const active of this.activeNotes.values()) {
         audioEngine.noteOffAccompaniment(active.trackId, active.midi);

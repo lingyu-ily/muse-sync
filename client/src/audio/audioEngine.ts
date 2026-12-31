@@ -1503,7 +1503,21 @@ export class MuseAudioEngine {
       binding = { midiChannel, gmProgram, isDrum, fallbackInstrument };
       this.accompanimentBindings.set(trackKey, binding);
       this.applyAccompanimentChannel(trackKey, binding);
-    } else if (binding.gmProgram !== gmProgram || binding.isDrum !== isDrum) {
+    } else if (
+      binding.gmProgram !== gmProgram ||
+      binding.isDrum !== isDrum ||
+      binding.fallbackInstrument !== fallbackInstrument
+    ) {
+      // Release any ringing notes before switching program/drum mode on this channel
+      if (this.synth) {
+        try {
+          this.synth.controllerChange(binding.midiChannel, 64, 0);
+          this.synth.controllerChange(binding.midiChannel, 123, 0);
+        } catch {
+          // ignore
+        }
+      }
+      this.fallback?.allNotesOff(`__acc_${trackKey}`);
       binding.gmProgram = gmProgram;
       binding.isDrum = isDrum;
       binding.fallbackInstrument = fallbackInstrument;

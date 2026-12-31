@@ -6,7 +6,7 @@ import {
   type ScoreStep,
 } from '@muse-sync/shared';
 
-export type PracticeMode = 'sync' | 'personal_wait' | 'room_wait';
+export type PracticeMode = 'sync' | 'local_preview' | 'personal_wait' | 'room_wait';
 
 export interface KeyGuideInfo {
   color: string;
@@ -54,6 +54,7 @@ export class FollowEngine {
   // Sync mode hit tracking
   private syncHitNoteIds = new Set<string>();
   private syncCountedNoteIds = new Set<string>();
+  private syncEvaluatedCount = 0;
   private hitCount = 0;
   private wrongCount = 0;
 
@@ -110,9 +111,27 @@ export class FollowEngine {
   resetStats(): void {
     this.syncHitNoteIds.clear();
     this.syncCountedNoteIds.clear();
+    this.syncEvaluatedCount = 0;
     this.hitCount = 0;
     this.wrongCount = 0;
     this.feedbackFlash.clear();
+  }
+
+  /**
+   * Clears sync hit markers for notes at or after `posMs` so seeking backward or A-B looping
+   * in sync / local_preview mode lets the player re-hit those notes cleanly.
+   */
+  clearSyncHitsFrom(posMs: number): void {
+    if (!this.score) return;
+    const cutoff = Math.max(0, posMs - 40);
+    for (const track of this.score.tracks) {
+      for (const n of track.notes) {
+        if (n.startMs >= cutoff) {
+          this.syncHitNoteIds.delete(n.id);
+          this.syncCountedNoteIds.delete(n.id);
+        }
+      }
+    }
   }
 
   setLocalPositionMs(posMs: number): void {
@@ -265,7 +284,10 @@ export class FollowEngine {
         const target = applyRangeLimit(n.midi, this.ffxivRangeMode, 'fold') ?? n.midi;
         if (target === midiNote && !this.syncHitNoteIds.has(n.id)) {
           this.syncHitNoteIds.add(n.id);
-          this.syncCountedNoteIds.add(n.id);
+          if (!this.syncCountedNoteIds.has(n.id)) {
+            this.syncCountedNoteIds.add(n.id);
+            this.syncEvaluatedCount++;
+          }
           this.hitCount++;
           matchedAny = true;
           break;
@@ -372,13 +394,14 @@ export class FollowEngine {
             !this.syncCountedNoteIds.has(n.id)
           ) {
             this.syncCountedNoteIds.add(n.id);
+            this.syncEvaluatedCount++;
           }
         }
       }
     }
 
-    const total = this.syncCountedNoteIds.size + this.wrongCount;
-    const accuracyPct = total > 0 ? Math.round((this.hitCount / total) * 100) : null;
+    const total = this.syncEvaluatedCount + this.wrongCount;
+    const accuracyPct = total > 0 ? Math.min(100, Math.round((this.hitCount / total) * 100)) : null;
 
     return {
       guideNotes,
@@ -388,7 +411,7 @@ export class FollowEngine {
       totalSteps: this.localSteps.length,
       accuracyPct,
       hitCount: this.hitCount,
-      missOrWrongCount: Math.max(0, this.syncCountedNoteIds.size - this.hitCount) + this.wrongCount,
+      missOrWrongCount: Math.max(0, this.syncEvaluatedCount - this.hitCount) + this.wrongCount,
       localStepCompleted: false,
     };
   }

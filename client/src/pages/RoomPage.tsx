@@ -2008,6 +2008,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             <ScoreWorkspace
               roomCode={roomCode}
               selfId={selfId}
+              selfInstrument={instrument}
               members={members}
               scoreState={scoreState}
               activeScore={activeScore}
