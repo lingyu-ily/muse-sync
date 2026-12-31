@@ -50,6 +50,11 @@ export interface AccompanimentLoadParams {
  * Note: Wait-mode step audition (`auditionAt`) always previews unselected tracks only so it
  * never spoils or doubles the player's own melody input.
  */
+export interface AccompanimentTickOptions extends PlaybackWindowOptions {
+  /** Forces playback of unselected tracks only (used in wait modes even when UI audio mode is 'all'). */
+  forceUnselected?: boolean;
+}
+
 export class AccompanimentPlayer {
   private score: ParsedScore | null = null;
   private unselectedNotes: ScheduledAccNote[] = [];
@@ -126,10 +131,9 @@ export class AccompanimentPlayer {
   }
 
   /**
-   * Called regularly (e.g. from 20ms scheduler) while score is playing in continuous modes
-   * ('sync' or 'local_preview').
+   * Called regularly (e.g. from 20ms scheduler) while score is flowing in continuous or wait modes.
    */
-  tick(posMs: number, isPlaying: boolean, options?: PlaybackWindowOptions): void {
+  tick(posMs: number, isPlaying: boolean, options?: AccompanimentTickOptions): void {
     if (!this.score) {
       if (this.activeNotes.size > 0) this.stopVoices();
       this.tracker.reset();
@@ -145,7 +149,7 @@ export class AccompanimentPlayer {
       return;
     }
 
-    const notes = this.mode === 'all' ? this.allNotes : this.unselectedNotes;
+    const notes = !options?.forceUnselected && this.mode === 'all' ? this.allNotes : this.unselectedNotes;
     if (this.mode === 'off' || notes.length === 0) {
       if (this.activeNotes.size > 0) this.stopVoices();
       return;

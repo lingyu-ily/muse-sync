@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   buildScoreSteps,
+  computeRoomWaitState,
   computeSyncedScorePositionMs,
   createDefaultPlaybackState,
   getInstrument,
@@ -1363,6 +1364,32 @@ export class RoomManager {
 
     switch (cmd.action) {
       case 'play': {
+        if (pb.mode === 'room_wait') {
+          const steps = this.getCollaborativeSteps(room, score);
+          const waitState = computeRoomWaitState(pb, score, now, steps.length);
+          if (waitState.isFinished || (steps.length > 0 && pb.stepIndex >= steps.length)) {
+            let startIdx = 0;
+            if (pb.loopEnabled && score.measures.length > 0) {
+              const bounds = getLoopBoundsMs(score, pb.loopStartMeasure, pb.loopEndMeasure);
+              const loopIdx = steps.findIndex(
+                (s) => s.timeMs >= bounds.startMs && s.timeMs < bounds.endMs
+              );
+              if (loopIdx >= 0) startIdx = loopIdx;
+            }
+            pb.stepIndex = startIdx;
+            pb.stepTimeMs = steps[startIdx]?.timeMs ?? 0;
+            pb.positionMs = pb.stepTimeMs;
+            pb.waitLoopWrap = false;
+            pb.isPlaying = false;
+            pb.anchorServerTime = now;
+            pb.stepReadyMembers = {};
+          } else if (waitState.isManuallyPaused) {
+            pb.isPlaying = true;
+            pb.anchorServerTime = now;
+          }
+          break;
+        }
+
         pb.mode = 'sync';
         const curPos = pb.isPlaying ? computeSyncedScorePositionMs(pb, score, now) : pb.positionMs;
         let startPos = curPos >= score.durationMs - 50 ? 0 : curPos;
@@ -1374,6 +1401,7 @@ export class RoomManager {
         }
         pb.positionMs = startPos;
         pb.isPlaying = true;
+        pb.waitLoopWrap = false;
         pb.stepReadyMembers = {};
 
         if (pb.countInBeforePlay) {
@@ -1400,7 +1428,14 @@ export class RoomManager {
       }
 
       case 'pause': {
-        if (pb.isPlaying) {
+        if (pb.mode === 'room_wait') {
+          const steps = this.getCollaborativeSteps(room, score);
+          const waitState = computeRoomWaitState(pb, score, now, steps.length);
+          pb.positionMs = waitState.positionMs;
+          pb.waitLoopWrap = Boolean(pb.waitLoopWrap && !waitState.hasWrapped);
+          pb.isPlaying = false;
+          pb.anchorServerTime = now;
+        } else if (pb.isPlaying) {
           pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
           pb.isPlaying = false;
           pb.anchorServerTime = now;
@@ -1410,31 +1445,44 @@ export class RoomManager {
 
       case 'stop': {
         pb.isPlaying = false;
-        pb.positionMs = 0;
+        pb.waitLoopWrap = false;
         pb.anchorServerTime = now;
         pb.stepIndex = 0;
         const steps = this.getCollaborativeSteps(room, score);
         pb.stepTimeMs = steps[0]?.timeMs ?? 0;
+        pb.positionMs = pb.mode === 'room_wait' ? pb.stepTimeMs : 0;
         pb.stepReadyMembers = {};
         break;
       }
 
       case 'seek': {
         const clamped = Math.max(0, Math.min(score.durationMs, Number(cmd.positionMs) || 0));
-        pb.positionMs = clamped;
-        pb.anchorServerTime = pb.isPlaying ? now + 150 : now;
         if (pb.mode === 'room_wait') {
           const steps = this.getCollaborativeSteps(room, score);
           const nextIdx = steps.findIndex((s) => s.timeMs >= clamped - 10);
           pb.stepIndex = nextIdx >= 0 ? nextIdx : Math.max(0, steps.length - 1);
           pb.stepTimeMs = steps[pb.stepIndex]?.timeMs ?? clamped;
+          pb.positionMs = pb.stepTimeMs;
+          pb.isPlaying = false;
+          pb.waitLoopWrap = false;
+          pb.anchorServerTime = now;
           pb.stepReadyMembers = {};
+        } else {
+          pb.positionMs = clamped;
+          pb.anchorServerTime = pb.isPlaying ? now + 150 : now;
         }
         break;
       }
 
       case 'set_speed': {
-        if (pb.isPlaying) {
+        if (pb.mode === 'room_wait') {
+          const steps = this.getCollaborativeSteps(room, score);
+          const waitState = computeRoomWaitState(pb, score, now, steps.length);
+          pb.positionMs = waitState.positionMs;
+          pb.waitLoopWrap = Boolean(pb.waitLoopWrap && !waitState.hasWrapped);
+          pb.isPlaying = waitState.isFlowing;
+          pb.anchorServerTime = now;
+        } else if (pb.isPlaying) {
           pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
           pb.anchorServerTime = now + 120;
         }
@@ -1443,7 +1491,14 @@ export class RoomManager {
       }
 
       case 'set_loop': {
-        if (pb.isPlaying) {
+        const steps = pb.mode === 'room_wait' ? this.getCollaborativeSteps(room, score) : null;
+        if (pb.mode === 'room_wait' && steps) {
+          const waitState = computeRoomWaitState(pb, score, now, steps.length);
+          pb.positionMs = waitState.positionMs;
+          pb.waitLoopWrap = Boolean(pb.waitLoopWrap && !waitState.hasWrapped);
+          pb.isPlaying = waitState.isFlowing;
+          pb.anchorServerTime = now;
+        } else if (pb.isPlaying) {
           pb.positionMs = computeSyncedScorePositionMs(pb, score, now);
           pb.anchorServerTime = now + 100;
         }
@@ -1456,6 +1511,10 @@ export class RoomManager {
             pb.loopStartMeasure,
             Math.min(score.totalMeasures, Math.round(cmd.loopEndMeasure))
           );
+        }
+        if (pb.mode === 'room_wait' && steps && !pb.loopEnabled && pb.waitLoopWrap) {
+          pb.waitLoopWrap = false;
+          pb.stepTimeMs = Math.max(pb.positionMs, steps[pb.stepIndex]?.timeMs ?? score.durationMs);
         }
         break;
       }
@@ -1471,6 +1530,7 @@ export class RoomManager {
           pb.isPlaying = false;
         }
         pb.mode = cmd.mode === 'room_wait' ? 'room_wait' : 'sync';
+        pb.waitLoopWrap = false;
         pb.anchorServerTime = now;
         pb.stepReadyMembers = {};
         if (pb.mode === 'room_wait') {
@@ -1479,7 +1539,7 @@ export class RoomManager {
           pb.stepIndex = idx >= 0 ? idx : 0;
           pb.stepTimeMs = steps[pb.stepIndex]?.timeMs ?? 0;
           pb.positionMs = pb.stepTimeMs;
-          systemMessage = this.makeSystemMessage(`${member.nickname} 啟用了「全房共等（彈一步走一步）」合奏模式`);
+          systemMessage = this.makeSystemMessage(`${member.nickname} 啟用了「全房共等（流暢下落步進）」合奏模式`);
           this.pushChat(room, systemMessage);
         } else {
           systemMessage = this.makeSystemMessage(`${member.nickname} 切換回「一般同步跟彈」模式`);
@@ -1494,6 +1554,9 @@ export class RoomManager {
         pb.stepIndex = clampedIdx;
         pb.stepTimeMs = steps[clampedIdx]?.timeMs ?? 0;
         pb.positionMs = pb.stepTimeMs;
+        pb.isPlaying = false;
+        pb.waitLoopWrap = false;
+        pb.anchorServerTime = now;
         pb.stepReadyMembers = {};
         break;
       }
@@ -1514,6 +1577,13 @@ export class RoomManager {
 
     const pb = room.scorePlayback;
     if (pb.mode !== 'room_wait' || pb.stepIndex !== stepIndex) return null;
+
+    const score = pb.activeScoreId ? room.scoreData.get(pb.activeScoreId) ?? null : null;
+    if (score) {
+      const steps = this.getCollaborativeSteps(room, score);
+      const waitState = computeRoomWaitState(pb, score, Date.now(), steps.length);
+      if (waitState.isManuallyPaused) return null;
+    }
 
     pb.stepReadyMembers[memberId] = Boolean(ready);
     this.maybeAdvanceRoomWaitStep(room);
@@ -1582,21 +1652,69 @@ export class RoomManager {
     const allReady = requiredPerformers.every((p) => pb.stepReadyMembers[p.id] === true);
     if (!allReady) return;
 
-    // Advance step (respecting loop bounds if enabled)
-    let nextIdx = pb.stepIndex + 1;
+    const now = Date.now();
+    const waitState = computeRoomWaitState(pb, score, now, steps.length);
+    const curPos = waitState.positionMs;
+    const stillBeforeWrap = Boolean(pb.waitLoopWrap && !waitState.hasWrapped);
+
+    // Advance step by starting a smooth flow segment to the next target (respecting loop & song tail)
+    const nextIdx = pb.stepIndex + 1;
     if (pb.loopEnabled && score.measures.length > 0) {
       const bounds = getLoopBoundsMs(score, pb.loopStartMeasure, pb.loopEndMeasure);
       if (nextIdx >= steps.length || steps[nextIdx].timeMs >= bounds.endMs) {
-        const loopStartStep = steps.findIndex((s) => s.timeMs >= bounds.startMs);
-        nextIdx = loopStartStep >= 0 ? loopStartStep : 0;
+        const loopStartStep = steps.findIndex(
+          (s) => s.timeMs >= bounds.startMs && s.timeMs < bounds.endMs
+        );
+        if (loopStartStep >= 0) {
+          pb.positionMs = curPos;
+          pb.anchorServerTime = now;
+          pb.stepIndex = loopStartStep;
+          pb.stepTimeMs = steps[loopStartStep].timeMs;
+          pb.waitLoopWrap = true;
+          pb.isPlaying = true;
+          pb.stepReadyMembers = {};
+          return;
+        }
+        // Loop window contains no notes: sit cleanly at loop start
+        pb.positionMs = bounds.startMs;
+        pb.anchorServerTime = now;
+        pb.stepIndex = steps.length;
+        pb.stepTimeMs = bounds.startMs;
+        pb.waitLoopWrap = false;
+        pb.isPlaying = false;
+        pb.stepReadyMembers = {};
+        return;
       }
-    } else if (nextIdx >= steps.length) {
-      nextIdx = 0; // wrap back to start after finishing final step
+
+      pb.positionMs = curPos;
+      pb.anchorServerTime = now;
+      pb.stepIndex = nextIdx;
+      pb.stepTimeMs = steps[nextIdx].timeMs;
+      pb.waitLoopWrap = stillBeforeWrap;
+      pb.isPlaying = true;
+      pb.stepReadyMembers = {};
+      return;
     }
 
+    if (nextIdx >= steps.length) {
+      // Flow out the final long note tail to score.durationMs, then stop cleanly at end
+      const endMs = Math.max(curPos, score.durationMs);
+      pb.positionMs = curPos;
+      pb.anchorServerTime = now;
+      pb.stepIndex = steps.length;
+      pb.stepTimeMs = endMs;
+      pb.waitLoopWrap = false;
+      pb.isPlaying = endMs > curPos + 1;
+      pb.stepReadyMembers = {};
+      return;
+    }
+
+    pb.positionMs = curPos;
+    pb.anchorServerTime = now;
     pb.stepIndex = nextIdx;
-    pb.stepTimeMs = steps[nextIdx]?.timeMs ?? 0;
-    pb.positionMs = pb.stepTimeMs;
+    pb.stepTimeMs = steps[nextIdx].timeMs;
+    pb.waitLoopWrap = false;
+    pb.isPlaying = true;
     pb.stepReadyMembers = {};
   }
 

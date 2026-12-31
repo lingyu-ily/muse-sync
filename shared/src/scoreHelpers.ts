@@ -34,6 +34,7 @@ export function createDefaultPlaybackState(): RoomScorePlaybackState {
     allowAllControl: false,
     stepIndex: 0,
     stepTimeMs: 0,
+    waitLoopWrap: false,
     stepReadyMembers: {},
   };
 }
@@ -337,6 +338,164 @@ export class ScorePlaybackWindowTracker {
   }
 }
 
+export interface WaitFlowInput {
+  isPlaying: boolean;
+  positionMs: number;
+  anchorTimeMs: number;
+  speed: number;
+  stepIndex: number;
+  stepTimeMs: number;
+  loopEnabled: boolean;
+  loopStartMeasure: number;
+  loopEndMeasure: number;
+  waitLoopWrap?: boolean;
+}
+
+export interface WaitFlowComputedState {
+  positionMs: number;
+  /** True while actively gliding along the timeline toward the target step or tail end. */
+  isFlowing: boolean;
+  /** True when arrived at and waiting on a valid target step. */
+  isWaitingAtTarget: boolean;
+  /** True when reached the end of the score after the final step (with loop disabled). */
+  isFinished: boolean;
+  /** True when manually paused mid-flow (not flowing, not waiting at target, not finished). */
+  isManuallyPaused: boolean;
+  /** Remaining score ms until reaching stepTimeMs (0 once arrived). */
+  remainingScoreMsToTarget: number;
+  /** True if a waitLoopWrap segment has already crossed loop endMs into loop startMs. */
+  hasWrapped: boolean;
+}
+
+/**
+ * Computes deterministic playhead position and state for continuous-flow wait modes
+ * (shared by personal_wait and collaborative room_wait).
+ */
+export function computeWaitFlowState(
+  state: WaitFlowInput,
+  score: ParsedScore | null,
+  nowMs: number,
+  totalSteps: number
+): WaitFlowComputedState {
+  const speed = Math.max(0.25, Math.min(1.5, state.speed || 1));
+  const basePos = Math.max(0, state.positionMs);
+  const hasTargetStep = totalSteps > 0 && state.stepIndex >= 0 && state.stepIndex < totalSteps;
+  const hasLoopBounds = Boolean(state.loopEnabled && score && score.measures.length > 0);
+  const bounds = hasLoopBounds && score
+    ? getLoopBoundsMs(score, state.loopStartMeasure, state.loopEndMeasure)
+    : null;
+  const useWrap = Boolean(state.waitLoopWrap && bounds);
+
+  if (!state.isPlaying) {
+    if (useWrap && bounds) {
+      const targetAfterWrap = Math.max(bounds.startMs, state.stepTimeMs);
+      const rem = Math.max(0, bounds.endMs - basePos) + Math.max(0, targetAfterWrap - bounds.startMs);
+      return {
+        positionMs: basePos,
+        isFlowing: false,
+        isWaitingAtTarget: false,
+        isFinished: false,
+        isManuallyPaused: rem > 1,
+        remainingScoreMsToTarget: rem,
+        hasWrapped: false,
+      };
+    }
+
+    const targetMs = Math.max(basePos, state.stepTimeMs);
+    const rem = Math.max(0, targetMs - basePos);
+    const arrived = rem <= 1;
+    const isFinished = !hasTargetStep && score !== null && arrived && (score.durationMs <= 0 || basePos >= score.durationMs - 1);
+    const isWaitingAtTarget = hasTargetStep && arrived;
+    return {
+      positionMs: basePos,
+      isFlowing: false,
+      isWaitingAtTarget,
+      isFinished,
+      isManuallyPaused: !isWaitingAtTarget && !isFinished && rem > 1,
+      remainingScoreMsToTarget: arrived ? 0 : rem,
+      hasWrapped: false,
+    };
+  }
+
+  const elapsedRealMs = Math.max(0, nowMs - state.anchorTimeMs);
+  const elapsedScoreMs = elapsedRealMs * speed;
+
+  if (useWrap && bounds) {
+    const tailDist = Math.max(0, bounds.endMs - basePos);
+    const targetAfterWrap = Math.max(bounds.startMs, state.stepTimeMs);
+    const headDist = Math.max(0, targetAfterWrap - bounds.startMs);
+    const totalDist = tailDist + headDist;
+
+    if (elapsedScoreMs < tailDist) {
+      return {
+        positionMs: basePos + elapsedScoreMs,
+        isFlowing: true,
+        isWaitingAtTarget: false,
+        isFinished: false,
+        isManuallyPaused: false,
+        remainingScoreMsToTarget: Math.max(0, totalDist - elapsedScoreMs),
+        hasWrapped: false,
+      };
+    }
+
+    const remAfterWrap = elapsedScoreMs - tailDist;
+    const arrived = remAfterWrap >= headDist;
+    const pos = arrived ? targetAfterWrap : bounds.startMs + remAfterWrap;
+    return {
+      positionMs: Math.max(0, pos),
+      isFlowing: !arrived,
+      isWaitingAtTarget: hasTargetStep && arrived,
+      isFinished: false,
+      isManuallyPaused: false,
+      remainingScoreMsToTarget: arrived ? 0 : Math.max(0, headDist - remAfterWrap),
+      hasWrapped: true,
+    };
+  }
+
+  const targetMs = Math.max(basePos, state.stepTimeMs);
+  const totalDist = targetMs - basePos;
+  const arrived = elapsedScoreMs >= totalDist;
+  const pos = arrived ? targetMs : basePos + elapsedScoreMs;
+
+  return {
+    positionMs: Math.max(0, pos),
+    isFlowing: !arrived,
+    isWaitingAtTarget: hasTargetStep && arrived,
+    isFinished: !hasTargetStep && arrived,
+    isManuallyPaused: false,
+    remainingScoreMsToTarget: arrived ? 0 : Math.max(0, totalDist - elapsedScoreMs),
+    hasWrapped: false,
+  };
+}
+
+/**
+ * Convenience wrapper for RoomScorePlaybackState in room_wait mode.
+ */
+export function computeRoomWaitState(
+  playback: RoomScorePlaybackState,
+  score: ParsedScore | null,
+  serverNow: number,
+  totalSteps: number
+): WaitFlowComputedState {
+  return computeWaitFlowState(
+    {
+      isPlaying: playback.isPlaying,
+      positionMs: playback.positionMs,
+      anchorTimeMs: playback.anchorServerTime,
+      speed: playback.speed,
+      stepIndex: playback.stepIndex,
+      stepTimeMs: playback.stepTimeMs,
+      loopEnabled: playback.loopEnabled,
+      loopStartMeasure: playback.loopStartMeasure,
+      loopEndMeasure: playback.loopEndMeasure,
+      waitLoopWrap: playback.waitLoopWrap,
+    },
+    score,
+    serverNow,
+    totalSteps
+  );
+}
+
 /**
  * Computes exact synchronized score playhead time (ms) from RoomScorePlaybackState & NTP serverNow.
  */
@@ -346,7 +505,7 @@ export function computeSyncedScorePositionMs(
   serverNow: number
 ): number {
   if (playback.mode === 'room_wait') {
-    return Math.max(0, playback.stepTimeMs);
+    return computeRoomWaitState(playback, score, serverNow, Math.max(1, playback.stepIndex + 1)).positionMs;
   }
   if (!playback.isPlaying) {
     return Math.max(0, playback.positionMs);

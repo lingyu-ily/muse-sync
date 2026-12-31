@@ -88,6 +88,13 @@ interface LocalPreviewPlaybackState {
   seekSeq: number;
 }
 
+interface LocalWaitConfigState {
+  speed: number;
+  loopEnabled: boolean;
+  loopStartMeasure: number;
+  loopEndMeasure: number;
+}
+
 function createDefaultLocalPreviewState(totalMeasures = 4): LocalPreviewPlaybackState {
   return {
     isPlaying: false,
@@ -98,6 +105,15 @@ function createDefaultLocalPreviewState(totalMeasures = 4): LocalPreviewPlayback
     loopStartMeasure: 1,
     loopEndMeasure: Math.max(1, Math.min(4, totalMeasures)),
     seekSeq: 0,
+  };
+}
+
+function createDefaultLocalWaitConfig(totalMeasures = 4): LocalWaitConfigState {
+  return {
+    speed: 1,
+    loopEnabled: false,
+    loopStartMeasure: 1,
+    loopEndMeasure: Math.max(1, Math.min(4, totalMeasures)),
   };
 }
 
@@ -179,6 +195,9 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   const [localPreview, setLocalPreview] = useState<LocalPreviewPlaybackState>(() =>
     createDefaultLocalPreviewState()
   );
+  const [localWaitConfig, setLocalWaitConfig] = useState<LocalWaitConfigState>(() =>
+    createDefaultLocalWaitConfig()
+  );
   const [showNoteNames, setShowNoteNames] = useState(true);
   const [showKeyHints, setShowKeyHints] = useState(true);
   const [jianpuKeyMode, setJianpuKeyMode] = useState<JianpuKeyMode>('fixed');
@@ -204,6 +223,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     hitCount: 0,
     missOrWrongCount: 0,
     localStepCompleted: false,
+    waitFlowPhase: 'idle',
   }));
 
   const followEngineRef = useRef<FollowEngine>(new FollowEngine());
@@ -237,20 +257,35 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   }, [localOverrideMode, scoreState.playback.mode]);
 
   const isLocalPreview = practiceMode === 'local_preview';
+  const isPersonalWait = practiceMode === 'personal_wait';
   const isContinuousMode = practiceMode === 'sync' || isLocalPreview;
   const isLocalDetached = localOverrideMode !== 'none';
   const activeAudioMode: ScoreAudioMode = isLocalPreview ? previewAudioMode : ensembleAudioMode;
 
-  const activeLoopEnabled = isLocalPreview ? localPreview.loopEnabled : scoreState.playback.loopEnabled;
+  const activeLoopEnabled = isLocalPreview
+    ? localPreview.loopEnabled
+    : isPersonalWait
+      ? localWaitConfig.loopEnabled
+      : scoreState.playback.loopEnabled;
   const activeLoopStartMeasure = isLocalPreview
     ? localPreview.loopStartMeasure
-    : scoreState.playback.loopStartMeasure;
+    : isPersonalWait
+      ? localWaitConfig.loopStartMeasure
+      : scoreState.playback.loopStartMeasure;
   const activeLoopEndMeasure = isLocalPreview
     ? localPreview.loopEndMeasure
-    : scoreState.playback.loopEndMeasure;
-  const activeSpeed = isLocalPreview ? localPreview.speed : scoreState.playback.speed;
+    : isPersonalWait
+      ? localWaitConfig.loopEndMeasure
+      : scoreState.playback.loopEndMeasure;
+  const activeSpeed = isLocalPreview
+    ? localPreview.speed
+    : isPersonalWait
+      ? localWaitConfig.speed
+      : scoreState.playback.speed;
   const isTransportPlaying = isLocalPreview ? localPreview.isPlaying : scoreState.playback.isPlaying;
   const canUseTransport = isLocalPreview || canControl;
+  const canEditSpeedAndLoop = isLocalDetached || canControl;
+  const canControlWait = isPersonalWait || canControl;
   const selfInstrumentName = getInstrument(selfInstrument).nameZh;
 
   // Auto-claim first track (or all tracks if <= 2) when a brand new score loads and member hasn't selected yet
@@ -268,14 +303,15 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     }
   }, [activeScore, onSelectTracks, scoreState.trackAssignments, selfId, selfMember]);
 
-  // Reset local preview state cleanly whenever active score changes
+  // Reset local preview & local wait state cleanly whenever active score changes
   useEffect(() => {
     accPlayerRef.current.stopAll();
     setLocalPreview(createDefaultLocalPreviewState(activeScore?.totalMeasures ?? 4));
+    setLocalWaitConfig(createDefaultLocalWaitConfig(activeScore?.totalMeasures ?? 4));
     setDisplayPosMs(0);
   }, [activeScore?.id, activeScore?.totalMeasures]);
 
-  // Reconfigure FollowEngine whenever score / tracks / range / mode / loop change
+  // Reconfigure FollowEngine whenever score / tracks / range / mode / speed / loop change
   useEffect(() => {
     followEngineRef.current.configure({
       score: activeScore,
@@ -286,6 +322,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
       loopEnabled: activeLoopEnabled,
       loopStartMeasure: activeLoopStartMeasure,
       loopEndMeasure: activeLoopEndMeasure,
+      localWaitSpeed: localWaitConfig.speed,
     });
   }, [
     activeScore,
@@ -296,6 +333,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     activeLoopEnabled,
     activeLoopStartMeasure,
     activeLoopEndMeasure,
+    localWaitConfig.speed,
   ]);
 
   // Sync room_wait step index from server
@@ -330,30 +368,41 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   // Fast real-time playhead getter (used by 60fps WaterfallCanvas & note matching)
   const playbackRef = useRef(scoreState.playback);
   const localPreviewRef = useRef(localPreview);
+  const localWaitConfigRef = useRef(localWaitConfig);
   const scoreRef = useRef(activeScore);
   const practiceModeRef = useRef(practiceMode);
   playbackRef.current = scoreState.playback;
   localPreviewRef.current = localPreview;
+  localWaitConfigRef.current = localWaitConfig;
   scoreRef.current = activeScore;
   practiceModeRef.current = practiceMode;
 
   const getPlayheadMs = useCallback((): number => {
     if (practiceModeRef.current === 'personal_wait') {
-      return followEngineRef.current.getLocalStepTimeMs();
+      return followEngineRef.current.getLocalPlayheadMs();
     }
     if (practiceModeRef.current === 'local_preview') {
       return computeLocalPreviewPositionMs(localPreviewRef.current, scoreRef.current, Date.now());
+    }
+    if (practiceModeRef.current === 'room_wait') {
+      return followEngineRef.current.getRoomWaitState(playbackRef.current, getServerNow()).positionMs;
     }
     return computeSyncedScorePositionMs(playbackRef.current, scoreRef.current, getServerNow());
   }, [getServerNow]);
 
   const getFollowSnapshot = useCallback((): FollowVisualSnapshot => {
+    const serverNow = getServerNow();
     const pos = getPlayheadMs();
     const isContinuousPlaying =
       (practiceModeRef.current === 'sync' && playbackRef.current.isPlaying) ||
       (practiceModeRef.current === 'local_preview' && localPreviewRef.current.isPlaying);
-    return followEngineRef.current.getSnapshot(pos, isContinuousPlaying);
-  }, [getPlayheadMs]);
+    return followEngineRef.current.getSnapshot(
+      pos,
+      isContinuousPlaying,
+      playbackRef.current,
+      serverNow
+    );
+  }, [getPlayheadMs, getServerNow]);
 
   // Scheduler loop: 20ms accompaniment tick + 60ms UI/keyboard highlight snapshot (only commits React state when values actually change)
   useEffect(() => {
@@ -373,19 +422,30 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
       snap.feedbackNotes.forEach((v, k) => {
         fbPart += `${k}:${v},`;
       });
-      return `${snap.currentStepIndex}|${snap.totalSteps}|${snap.hitCount}|${snap.missOrWrongCount}|${snap.localStepCompleted ? 1 : 0}|${guidePart}|${fbPart}`;
+      return `${snap.currentStepIndex}|${snap.totalSteps}|${snap.hitCount}|${snap.missOrWrongCount}|${snap.localStepCompleted ? 1 : 0}|${snap.waitFlowPhase}|${guidePart}|${fbPart}`;
     };
 
     const timer = setInterval(() => {
       const mode = practiceModeRef.current;
       const score = scoreRef.current;
+      const now = Date.now();
       const serverNow = getServerNow();
+
+      const localWaitState =
+        mode === 'personal_wait' ? followEngineRef.current.getLocalWaitState(now) : null;
+      const roomWaitState =
+        mode === 'room_wait'
+          ? followEngineRef.current.getRoomWaitState(playbackRef.current, serverNow)
+          : null;
+
       const pos =
         mode === 'personal_wait'
-          ? followEngineRef.current.getLocalStepTimeMs()
-          : mode === 'local_preview'
-            ? computeLocalPreviewPositionMs(localPreviewRef.current, score, Date.now())
-            : computeSyncedScorePositionMs(playbackRef.current, score, serverNow);
+          ? localWaitState!.positionMs
+          : mode === 'room_wait'
+            ? roomWaitState!.positionMs
+            : mode === 'local_preview'
+              ? computeLocalPreviewPositionMs(localPreviewRef.current, score, now)
+              : computeSyncedScorePositionMs(playbackRef.current, score, serverNow);
 
       let isContinuousPlaying =
         (mode === 'sync' && playbackRef.current.isPlaying) ||
@@ -409,7 +469,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
         const endPos = score.durationMs;
         accPlayerRef.current.stopAll();
         setLocalPreview((prev) =>
-          prev.isPlaying ? { ...prev, isPlaying: false, positionMs: endPos, anchorLocalTime: Date.now() } : prev
+          prev.isPlaying ? { ...prev, isPlaying: false, positionMs: endPos, anchorLocalTime: now } : prev
         );
       }
 
@@ -417,9 +477,9 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
       const loopActive =
         mode === 'local_preview'
           ? localPreviewRef.current.loopEnabled
-          : mode === 'sync'
-            ? playbackRef.current.loopEnabled
-            : false;
+          : mode === 'personal_wait'
+            ? localWaitConfigRef.current.loopEnabled
+            : playbackRef.current.loopEnabled;
       if (isContinuousPlaying && loopActive && prevTickPosMs >= 0 && pos < prevTickPosMs - 50) {
         followEngineRef.current.clearSyncHitsFrom(pos);
       }
@@ -427,6 +487,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
       // Gate synced accompaniment on anchorServerTime with monotonic latch against small NTP jitter
       let isAccompanimentPlaying = false;
+      let forceUnselected = false;
       if (mode === 'sync') {
         const pb = playbackRef.current;
         if (!pb.isPlaying) {
@@ -440,9 +501,17 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
           }
           isAccompanimentPlaying = startedSyncAnchor === pb.anchorServerTime;
         }
-      } else {
+      } else if (mode === 'local_preview') {
         startedSyncAnchor = null;
-        isAccompanimentPlaying = mode === 'local_preview' && isContinuousPlaying;
+        isAccompanimentPlaying = isContinuousPlaying;
+      } else if (mode === 'personal_wait') {
+        startedSyncAnchor = null;
+        isAccompanimentPlaying = Boolean(localWaitState?.isFlowing);
+        forceUnselected = true;
+      } else if (mode === 'room_wait') {
+        startedSyncAnchor = null;
+        isAccompanimentPlaying = Boolean(roomWaitState?.isFlowing);
+        forceUnselected = true;
       }
 
       const loopBounds =
@@ -451,20 +520,28 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               score,
               mode === 'local_preview'
                 ? localPreviewRef.current.loopStartMeasure
-                : playbackRef.current.loopStartMeasure,
+                : mode === 'personal_wait'
+                  ? localWaitConfigRef.current.loopStartMeasure
+                  : playbackRef.current.loopStartMeasure,
               mode === 'local_preview'
                 ? localPreviewRef.current.loopEndMeasure
-                : playbackRef.current.loopEndMeasure
+                : mode === 'personal_wait'
+                  ? localWaitConfigRef.current.loopEndMeasure
+                  : playbackRef.current.loopEndMeasure
             )
           : null;
       const anchorPosMs =
         mode === 'local_preview'
           ? localPreviewRef.current.positionMs
-          : mode === 'sync'
-            ? playbackRef.current.positionMs
-            : undefined;
+          : mode === 'personal_wait'
+            ? followEngineRef.current.getLocalWaitAnchorPosMs()
+            : playbackRef.current.positionMs;
 
-      accPlayerRef.current.tick(pos, isAccompanimentPlaying, { anchorPosMs, loopBounds });
+      accPlayerRef.current.tick(pos, isAccompanimentPlaying, {
+        anchorPosMs,
+        loopBounds,
+        forceUnselected,
+      });
 
       tickCount++;
       if (tickCount % 3 === 0) {
@@ -473,7 +550,13 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
           setDisplayPosMs(pos);
         }
 
-        const snap = followEngineRef.current.getSnapshot(pos, isContinuousPlaying);
+        const snap = followEngineRef.current.getSnapshot(
+          pos,
+          isContinuousPlaying,
+          playbackRef.current,
+          serverNow,
+          now
+        );
         const sig = buildSnapSignature(snap);
         if (sig !== lastSnapSig) {
           lastSnapSig = sig;
@@ -488,14 +571,20 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   // Register Note-On callback from RoomPage (MIDI, keyboard, VirtualKeyboard)
   useEffect(() => {
     const handler = (midiNote: number) => {
+      const serverNow = getServerNow();
       const pos = getPlayheadMs();
       const isContinuousPlaying =
         (practiceModeRef.current === 'sync' && playbackRef.current.isPlaying) ||
         (practiceModeRef.current === 'local_preview' && localPreviewRef.current.isPlaying);
-      const res = followEngineRef.current.onLocalNoteOn(midiNote, pos, isContinuousPlaying);
+      const res = followEngineRef.current.onLocalNoteOn(
+        midiNote,
+        pos,
+        isContinuousPlaying,
+        playbackRef.current,
+        serverNow
+      );
 
       if (res.advancedPersonalStep) {
-        accPlayerRef.current.auditionAt(res.advancedPersonalStep.timeMs);
         setDisplayPosMs(res.advancedPersonalStep.timeMs);
       }
       if (res.completedRoomStep !== undefined) {
@@ -504,7 +593,9 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
       const snap = followEngineRef.current.getSnapshot(
         res.advancedPersonalStep?.timeMs ?? pos,
-        isContinuousPlaying
+        isContinuousPlaying,
+        playbackRef.current,
+        serverNow
       );
       setFollowSnap(snap);
       onFollowVisualChange(snap);
@@ -512,13 +603,18 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
     registerNoteInputHandler(handler);
     return () => registerNoteInputHandler(null);
-  }, [getPlayheadMs, onFollowVisualChange, onReportStepReady, registerNoteInputHandler]);
+  }, [getPlayheadMs, getServerNow, onFollowVisualChange, onReportStepReady, registerNoteInputHandler]);
 
   const handleSeekMs = useCallback(
     (ms: number) => {
       if (practiceMode === 'personal_wait') {
+        accPlayerRef.current.stopAll();
         followEngineRef.current.setLocalPositionMs(ms);
-        setDisplayPosMs(followEngineRef.current.getLocalStepTimeMs());
+        const nextPos = followEngineRef.current.getLocalPlayheadMs();
+        setDisplayPosMs(nextPos);
+        const snap = followEngineRef.current.getSnapshot(nextPos, false);
+        setFollowSnap(snap);
+        onFollowVisualChange(snap);
       } else if (practiceMode === 'local_preview') {
         const maxMs = activeScore?.durationMs ?? 0;
         const clamped = Math.max(0, maxMs > 0 ? Math.min(maxMs, ms) : ms);
@@ -534,7 +630,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
         onTransport({ action: 'seek', positionMs: ms });
       }
     },
-    [activeScore?.durationMs, canControl, onTransport, practiceMode]
+    [activeScore?.durationMs, canControl, onFollowVisualChange, onTransport, practiceMode]
   );
 
   const handleSeekMeasure = useCallback(
@@ -591,6 +687,37 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     }
   }, [activeScore, canControl, onTransport, onUnlockAudio, practiceMode, scoreState.playback.isPlaying]);
 
+  const handleWaitPauseResume = useCallback(() => {
+    void onUnlockAudio();
+    if (practiceMode === 'personal_wait') {
+      const waitState = followEngineRef.current.getLocalWaitState();
+      if (waitState.isFlowing) {
+        followEngineRef.current.pauseLocalWait();
+        accPlayerRef.current.stopAll();
+      } else {
+        followEngineRef.current.resumeLocalWait();
+      }
+      const nextPos = followEngineRef.current.getLocalPlayheadMs();
+      setDisplayPosMs(nextPos);
+      const snap = followEngineRef.current.getSnapshot(nextPos, false);
+      setFollowSnap(snap);
+      onFollowVisualChange(snap);
+      return;
+    }
+
+    if (practiceMode === 'room_wait' && canControl) {
+      const waitState = followEngineRef.current.getRoomWaitState(
+        playbackRef.current,
+        getServerNow()
+      );
+      if (waitState.isFlowing) {
+        onTransport({ action: 'pause' });
+      } else {
+        onTransport({ action: 'play' });
+      }
+    }
+  }, [canControl, getServerNow, onFollowVisualChange, onTransport, onUnlockAudio, practiceMode]);
+
   const handleStop = useCallback(() => {
     accPlayerRef.current.stopAll();
     followEngineRef.current.resetStats();
@@ -624,6 +751,10 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
         });
         return;
       }
+      if (practiceMode === 'personal_wait') {
+        setLocalWaitConfig((prev) => ({ ...prev, speed }));
+        return;
+      }
       if (canControl) {
         onTransport({ action: 'set_speed', speed });
       }
@@ -650,6 +781,26 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             ...prev,
             positionMs: currentPos,
             anchorLocalTime: now,
+            loopEnabled: patch.loopEnabled,
+            loopStartMeasure: nextStart,
+            loopEndMeasure: nextEnd,
+          };
+        });
+        return;
+      }
+      if (practiceMode === 'personal_wait') {
+        const totalMeasures = Math.max(1, activeScore?.totalMeasures ?? 1);
+        setLocalWaitConfig((prev) => {
+          const nextStart = Math.max(
+            1,
+            Math.min(totalMeasures, Math.round(patch.loopStartMeasure ?? prev.loopStartMeasure))
+          );
+          const nextEnd = Math.max(
+            nextStart,
+            Math.min(totalMeasures, Math.round(patch.loopEndMeasure ?? prev.loopEndMeasure))
+          );
+          return {
+            ...prev,
             loopEnabled: patch.loopEnabled,
             loopStartMeasure: nextStart,
             loopEndMeasure: nextEnd,
@@ -725,10 +876,31 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
         practiceMode === 'local_preview'
           ? computeLocalPreviewPositionMs(localPreview, activeScore, Date.now())
           : computeSyncedScorePositionMs(scoreState.playback, activeScore, getServerNow());
+      const totalMeasures = Math.max(1, activeScore?.totalMeasures ?? 1);
+      const srcSpeed = practiceMode === 'local_preview' ? localPreview.speed : scoreState.playback.speed;
+      const srcLoopEnabled =
+        practiceMode === 'local_preview' ? localPreview.loopEnabled : scoreState.playback.loopEnabled;
+      const srcLoopStart =
+        practiceMode === 'local_preview'
+          ? localPreview.loopStartMeasure
+          : scoreState.playback.loopStartMeasure;
+      const srcLoopEnd =
+        practiceMode === 'local_preview'
+          ? localPreview.loopEndMeasure
+          : scoreState.playback.loopEndMeasure;
+      const startM = Math.max(1, Math.min(totalMeasures, srcLoopStart));
+      const endM = Math.max(startM, Math.min(totalMeasures, srcLoopEnd));
+
       setLocalPreview((prev) => (prev.isPlaying ? { ...prev, isPlaying: false } : prev));
+      setLocalWaitConfig({
+        speed: srcSpeed,
+        loopEnabled: srcLoopEnabled,
+        loopStartMeasure: startM,
+        loopEndMeasure: endM,
+      });
       followEngineRef.current.setLocalPositionMs(basePos);
       setLocalOverrideMode('personal_wait');
-      setDisplayPosMs(followEngineRef.current.getLocalStepTimeMs());
+      setDisplayPosMs(followEngineRef.current.getLocalPlayheadMs());
       accPlayerRef.current.stopAll();
     } else if (next === 'sync') {
       setLocalPreview((prev) => (prev.isPlaying ? { ...prev, isPlaying: false } : prev));
@@ -1016,53 +1188,105 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    disabled={practiceMode === 'room_wait' && !canControl}
+                    disabled={!canControlWait || followSnap.waitFlowPhase === 'waiting'}
+                    title={
+                      followSnap.waitFlowPhase === 'flowing'
+                        ? '暫停音符下落'
+                        : followSnap.waitFlowPhase === 'paused'
+                          ? '繼續音符下落'
+                          : followSnap.waitFlowPhase === 'finished'
+                            ? '回到開頭重新跟彈'
+                            : '請彈奏當前亮起按鍵以繼續下落'
+                    }
+                    onClick={handleWaitPauseResume}
+                    className={`flex min-w-[58px] items-center justify-center gap-1 rounded px-2 py-1 font-semibold transition-colors duration-150 disabled:opacity-45 ${
+                      followSnap.waitFlowPhase === 'paused' || followSnap.waitFlowPhase === 'finished'
+                        ? 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
+                        : 'border border-eorzea-border bg-eorzea-surface text-eorzea-ivory hover:border-eorzea-goldDim'
+                    }`}
+                  >
+                    {followSnap.waitFlowPhase === 'flowing' ? (
+                      <>
+                        <Pause className="h-3.5 w-3.5" /> 暫停
+                      </>
+                    ) : followSnap.waitFlowPhase === 'finished' ? (
+                      <>
+                        <Play className="h-3.5 w-3.5" /> 重播
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" /> 繼續
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canControlWait}
                     title="上一步"
                     onClick={() => {
+                      accPlayerRef.current.stopAll();
                       if (practiceMode === 'personal_wait') {
                         followEngineRef.current.setLocalStepIndex(followSnap.currentStepIndex - 1);
-                        setDisplayPosMs(followEngineRef.current.getLocalStepTimeMs());
+                        const nextPos = followEngineRef.current.getLocalPlayheadMs();
+                        setDisplayPosMs(nextPos);
+                        const snap = followEngineRef.current.getSnapshot(nextPos, false);
+                        setFollowSnap(snap);
+                        onFollowVisualChange(snap);
                       } else {
                         onTransport({ action: 'set_step', stepIndex: scoreState.playback.stepIndex - 1 });
                       }
                     }}
-                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-ivory hover:border-eorzea-goldDim disabled:opacity-40"
+                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-ivory transition-colors duration-150 hover:border-eorzea-goldDim disabled:opacity-40"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
                   </button>
                   <span className="px-1.5 text-[11px] font-semibold tabular-nums text-eorzea-goldBright">
-                    步驟 {Math.min(followSnap.totalSteps, followSnap.currentStepIndex + 1)} / {followSnap.totalSteps}
+                    步驟{' '}
+                    {followSnap.totalSteps === 0
+                      ? 0
+                      : Math.min(followSnap.totalSteps, followSnap.currentStepIndex + 1)}{' '}
+                    / {followSnap.totalSteps}
                   </span>
                   <button
                     type="button"
-                    disabled={practiceMode === 'room_wait' && !canControl}
+                    disabled={!canControlWait}
                     title="跳過此步"
                     onClick={() => {
+                      accPlayerRef.current.stopAll();
                       if (practiceMode === 'personal_wait') {
                         followEngineRef.current.setLocalStepIndex(followSnap.currentStepIndex + 1);
-                        setDisplayPosMs(followEngineRef.current.getLocalStepTimeMs());
+                        const nextPos = followEngineRef.current.getLocalPlayheadMs();
+                        setDisplayPosMs(nextPos);
+                        const snap = followEngineRef.current.getSnapshot(nextPos, false);
+                        setFollowSnap(snap);
+                        onFollowVisualChange(snap);
                       } else {
                         onTransport({ action: 'set_step', stepIndex: scoreState.playback.stepIndex + 1 });
                       }
                     }}
-                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-ivory hover:border-eorzea-goldDim disabled:opacity-40"
+                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-ivory transition-colors duration-150 hover:border-eorzea-goldDim disabled:opacity-40"
                   >
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    disabled={practiceMode === 'room_wait' && !canControl}
+                    disabled={!canControlWait}
                     title="從頭開始"
                     onClick={() => {
+                      accPlayerRef.current.stopAll();
                       followEngineRef.current.resetStats();
                       if (practiceMode === 'personal_wait') {
                         followEngineRef.current.setLocalStepIndex(0);
-                        setDisplayPosMs(followEngineRef.current.getLocalStepTimeMs());
+                        const nextPos = followEngineRef.current.getLocalPlayheadMs();
+                        setDisplayPosMs(nextPos);
+                        const snap = followEngineRef.current.getSnapshot(nextPos, false);
+                        setFollowSnap(snap);
+                        onFollowVisualChange(snap);
                       } else {
                         onTransport({ action: 'set_step', stepIndex: 0 });
                       }
                     }}
-                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-muted hover:text-eorzea-ivory disabled:opacity-40"
+                    className="rounded border border-eorzea-border bg-eorzea-surface p-1 text-eorzea-muted transition-colors duration-150 hover:text-eorzea-ivory disabled:opacity-40"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                   </button>
@@ -1095,7 +1319,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               {/* Speed */}
               <select
                 aria-label="播放速度"
-                disabled={!canUseTransport}
+                disabled={!canEditSpeedAndLoop}
                 value={activeSpeed}
                 onChange={(e) => handleSetSpeed(Number(e.target.value))}
                 className="rounded border border-eorzea-border bg-eorzea-surface px-1.5 py-0.5 tabular-nums text-eorzea-ivory focus:border-eorzea-gold focus:outline-none disabled:opacity-50"
@@ -1111,7 +1335,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-surface px-1.5 py-0.5">
                 <button
                   type="button"
-                  disabled={!canUseTransport}
+                  disabled={!canEditSpeedAndLoop}
                   onClick={() => handleSetLoop({ loopEnabled: !activeLoopEnabled })}
                   className={`flex items-center gap-0.5 font-medium transition-colors duration-150 disabled:opacity-45 ${
                     activeLoopEnabled ? 'text-eorzea-aether' : 'text-eorzea-muted'
@@ -1123,7 +1347,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 <input
                   type="number"
                   aria-label="循環起始小節"
-                  disabled={!canUseTransport}
+                  disabled={!canEditSpeedAndLoop}
                   min={1}
                   max={activeScore.totalMeasures}
                   value={activeLoopStartMeasure}
@@ -1139,7 +1363,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 <input
                   type="number"
                   aria-label="循環結束小節"
-                  disabled={!canUseTransport}
+                  disabled={!canEditSpeedAndLoop}
                   min={activeLoopStartMeasure}
                   max={activeScore.totalMeasures}
                   value={activeLoopEndMeasure}
@@ -1355,7 +1579,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                     title={
                       isContinuousMode
                         ? `播放全部音軌：已選軌以「${selfInstrumentName}」${ffxivRangeMode ? '（依 FFXIV 3 八度折疊）' : ''}發聲，未選軌維持原譜音色`
-                        : '等待模式僅預聽未選軌伴奏；切回同步合奏或本機試聽時會播放全部音軌'
+                        : '步進模式流動時僅播放未選軌伴奏；切回同步合奏或本機試聽時會播放全部音軌'
                     }
                     onClick={() => handleSelectAudioMode('all')}
                     className={`rounded px-2 py-0.5 font-medium transition-colors duration-150 ${
@@ -1388,7 +1612,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
                 {!isContinuousMode && activeAudioMode === 'all' && (
                   <span className="text-[10px] text-eorzea-muted">
-                    步進模式僅預聽未選軌
+                    步進模式僅播放未選軌伴奏
                   </span>
                 )}
               </div>
@@ -1399,11 +1623,17 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               <div className="mt-1.5 flex items-center justify-between border-t border-eorzea-border/50 pt-1 text-xs">
                 <span className="text-emerald-300">
                   全房共等模式：
-                  {waitingMemberNames.length > 0
-                    ? `等待 ${waitingMemberNames.join('、')} 彈奏當前步驟...`
-                    : '全員就緒，正在推進下一步！'}
+                  {followSnap.waitFlowPhase === 'finished'
+                    ? '已彈奏至曲尾'
+                    : followSnap.waitFlowPhase === 'paused'
+                      ? '已暫停下落'
+                      : followSnap.waitFlowPhase === 'flowing'
+                        ? '音符下落推進中...'
+                        : waitingMemberNames.length > 0
+                          ? `等待 ${waitingMemberNames.join('、')} 彈奏當前步驟...`
+                          : '全員就緒，正在推進下一步！'}
                 </span>
-                {followSnap.localStepCompleted && (
+                {followSnap.localStepCompleted && followSnap.waitFlowPhase === 'waiting' && (
                   <span className="text-eorzea-goldBright">你已完成此步</span>
                 )}
               </div>

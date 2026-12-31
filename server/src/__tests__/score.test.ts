@@ -5,13 +5,16 @@ import { describe, expect, it } from 'vitest';
 import {
   ScorePlaybackWindowTracker,
   buildScoreSteps,
+  computeRoomWaitState,
   computeSyncedScorePositionMs,
+  computeWaitFlowState,
   createDefaultPlaybackState,
   fifthsToKeyLabel,
   gmProgramToFfxivInstrument,
   isSyncedScorePlaybackActive,
   midiToJianpu,
 } from '@muse-sync/shared';
+import { FollowEngine } from '../../../client/src/score/followEngine.js';
 import { RoomManager } from '../roomManager.js';
 import { parseMidiBuffer } from '../score/midiParser.js';
 import { parseMusicXmlBuffer } from '../score/musicXmlParser.js';
@@ -563,10 +566,223 @@ describe('RoomManager Score Queue, Permissions & Collaborative Wait Mode', () =>
     expect(afterP2?.stepIndex).toBe(1);
     expect(afterP2?.stepReadyMembers).toEqual({});
 
-    // On step 1, host1 finishes and p2 leaves mid-song -> room does not deadlock, advances automatically!
+    // On step 1, host1 finishes and p2 leaves mid-song -> room does not deadlock, flows out final tail!
     rm.reportStepReady(code, 'host1', 1, true);
     rm.leaveRoom(code, 'p2');
     const stateAfterLeave = rm.getScoreState(code);
-    expect(stateAfterLeave?.playback.stepIndex).toBe(0); // wrapped after final step 1
+    expect(stateAfterLeave?.playback.stepIndex).toBe(2); // past final step 1, flowing out tail to durationMs
+    expect(stateAfterLeave?.playback.stepTimeMs).toBeGreaterThanOrEqual(parsed.durationMs);
+  });
+
+  it('supports continuous wait-flow segments, pause/resume, loop wraparound, and 220ms pre-hit window', () => {
+    const score = parseMidiBuffer(makeSampleMidiBuffer(), 'Eorzea Prelude', 'score-flow');
+    // Sample MIDI has 2 steps on Piano track: step 0 at 0ms [43, 60, 64] (dur up to 1000ms), step 1 at 500ms [72] (dur 500ms), durationMs = 1000ms
+
+    // 1. Pure math: computeWaitFlowState flowing, arriving, manual pause, and loop wraparound
+    const midFlow = computeWaitFlowState(
+      {
+        isPlaying: true,
+        positionMs: 0,
+        anchorTimeMs: 10_000,
+        speed: 0.5,
+        stepIndex: 1,
+        stepTimeMs: 500,
+        loopEnabled: false,
+        loopStartMeasure: 1,
+        loopEndMeasure: 1,
+      },
+      score,
+      10_400, // 400ms real * 0.5x = 200ms score
+      2
+    );
+    expect(midFlow.positionMs).toBe(200);
+    expect(midFlow.isFlowing).toBe(true);
+    expect(midFlow.isWaitingAtTarget).toBe(false);
+    expect(midFlow.remainingScoreMsToTarget).toBe(300);
+
+    const arrived = computeWaitFlowState(
+      {
+        isPlaying: true,
+        positionMs: 0,
+        anchorTimeMs: 10_000,
+        speed: 0.5,
+        stepIndex: 1,
+        stepTimeMs: 500,
+        loopEnabled: false,
+        loopStartMeasure: 1,
+        loopEndMeasure: 1,
+      },
+      score,
+      11_200, // past arrival (1000ms real)
+      2
+    );
+    expect(arrived.positionMs).toBe(500);
+    expect(arrived.isFlowing).toBe(false);
+    expect(arrived.isWaitingAtTarget).toBe(true);
+
+    // Loop wraparound: flowing from 500ms -> loop end (2000ms) -> loop start (0ms) -> step 0 (0ms)
+    const beforeWrap = computeWaitFlowState(
+      {
+        isPlaying: true,
+        positionMs: 500,
+        anchorTimeMs: 20_000,
+        speed: 1,
+        stepIndex: 0,
+        stepTimeMs: 0,
+        loopEnabled: true,
+        loopStartMeasure: 1,
+        loopEndMeasure: 1,
+        waitLoopWrap: true,
+      },
+      score,
+      20_500,
+      2
+    );
+    expect(beforeWrap.positionMs).toBe(1000);
+    expect(beforeWrap.isFlowing).toBe(true);
+    expect(beforeWrap.hasWrapped).toBe(false);
+
+    const afterWrap = computeWaitFlowState(
+      {
+        isPlaying: true,
+        positionMs: 500,
+        anchorTimeMs: 20_000,
+        speed: 1,
+        stepIndex: 0,
+        stepTimeMs: 0,
+        loopEnabled: true,
+        loopStartMeasure: 1,
+        loopEndMeasure: 1,
+        waitLoopWrap: true,
+      },
+      score,
+      22_000,
+      2
+    );
+    expect(afterWrap.positionMs).toBe(0);
+    expect(afterWrap.isFlowing).toBe(false);
+    expect(afterWrap.isWaitingAtTarget).toBe(true);
+    expect(afterWrap.hasWrapped).toBe(true);
+
+    // 2. FollowEngine personal_wait: waiting guideNotes, flowing clears guideNotes, pre-hit window, pause/resume, final tail
+    const engine = new FollowEngine();
+    engine.configure({
+      score,
+      selectedTrackIds: [score.tracks[0].id],
+      roomUnionTrackIds: [score.tracks[0].id],
+      ffxivRangeMode: false,
+      practiceMode: 'personal_wait',
+      loopEnabled: false,
+      loopStartMeasure: 1,
+      loopEndMeasure: 1,
+      localWaitSpeed: 1,
+    });
+    engine.setLocalStepIndex(0, 1_000);
+
+    // Initial waiting state: guideNotes shows step 0 chord [43, 60, 64]
+    const snapWait0 = engine.getSnapshot(0, false, undefined, undefined, 1_000);
+    expect(snapWait0.waitFlowPhase).toBe('waiting');
+    expect(Array.from(snapWait0.guideNotes.keys()).sort((a, b) => a - b)).toEqual([43, 60, 64]);
+
+    // Hit step 0 chord at t=1000 -> starts flowing from 0ms toward 500ms (not jumping!)
+    engine.onLocalNoteOn(43, 0, false, undefined, undefined, 1_000);
+    engine.onLocalNoteOn(60, 0, false, undefined, undefined, 1_000);
+    const adv0 = engine.onLocalNoteOn(64, 0, false, undefined, undefined, 1_000);
+    expect(adv0.advancedPersonalStep?.stepIndex).toBe(1);
+    expect(engine.getLocalPlayheadMs(1_000)).toBe(0);
+    expect(engine.getLocalPlayheadMs(1_200)).toBe(200);
+
+    // While flowing, guideNotes stays empty (minimalist mode)
+    const snapFlow = engine.getSnapshot(200, false, undefined, undefined, 1_200);
+    expect(snapFlow.waitFlowPhase).toBe('flowing');
+    expect(snapFlow.guideNotes.size).toBe(0);
+
+    // Pressing step 1 note (72) TOO EARLY (300ms remaining > 220ms window) counts wrong & does not advance
+    engine.onLocalNoteOn(72, 200, false, undefined, undefined, 1_200);
+    expect(engine.getLocalStepIndex()).toBe(1);
+    expect(engine.getSnapshot(200, false, undefined, undefined, 1_200).missOrWrongCount).toBe(1);
+
+    // Pause & resume mid-flow preserves exact position
+    engine.pauseLocalWait(1_250);
+    expect(engine.getLocalPlayheadMs(1_500)).toBe(250);
+    expect(engine.getSnapshot(250, false, undefined, undefined, 1_500).waitFlowPhase).toBe('paused');
+    engine.resumeLocalWait(1_500);
+    expect(engine.getLocalPlayheadMs(1_600)).toBe(350);
+
+    // Inside 220ms pre-hit window (150ms remaining at t=1600, pos=350ms): hitting 72 advances smoothly without jumping!
+    const adv1 = engine.onLocalNoteOn(72, 350, false, undefined, undefined, 1_600);
+    expect(adv1.advancedPersonalStep?.stepIndex).toBe(2); // flowing out final tail to 1000ms
+    expect(engine.getLocalPlayheadMs(1_600)).toBe(350); // no teleport!
+    expect(engine.getLocalPlayheadMs(1_850)).toBe(600); // glides seamlessly past 500ms
+    const endCheckTime = 1_600 + Math.ceil(score.durationMs) + 200;
+    expect(engine.getLocalPlayheadMs(endCheckTime)).toBe(score.durationMs); // stops cleanly at song end
+    expect(engine.getSnapshot(score.durationMs, false, undefined, undefined, endCheckTime).waitFlowPhase).toBe('finished');
+
+    // Resume from finished restarts waiting at step 0
+    engine.resumeLocalWait(endCheckTime + 100);
+    expect(engine.getLocalStepIndex()).toBe(0);
+    expect(engine.getSnapshot(0, false, undefined, undefined, endCheckTime + 100).waitFlowPhase).toBe('waiting');
+
+    // 3. RoomManager room_wait pause/resume stays in room_wait & loop wraps with waitLoopWrap
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '步進測試房' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+    rm.joinRoom('h1', { code, nickname: '房主', role: 'performer' });
+    rm.addScoreItem(
+      code,
+      'h1',
+      {
+        id: 'score-flow',
+        title: score.title,
+        sourceFormat: 'midi',
+        status: 'ready',
+        uploadedById: 'h1',
+        uploadedByName: '房主',
+        uploadedAt: Date.now(),
+        durationMs: score.durationMs,
+        totalMeasures: score.totalMeasures,
+        trackCount: score.tracks.length,
+      },
+      score
+    );
+    rm.setMemberTracks(code, 'h1', [score.tracks[0].id]);
+    rm.applyScoreTransport(code, 'h1', { action: 'set_mode', mode: 'room_wait' });
+    rm.applyScoreTransport(code, 'h1', {
+      action: 'set_loop',
+      loopEnabled: true,
+      loopStartMeasure: 1,
+      loopEndMeasure: 1,
+    });
+
+    const afterStep0 = rm.reportStepReady(code, 'h1', 0, true);
+    expect(afterStep0?.mode).toBe('room_wait');
+    expect(afterStep0?.isPlaying).toBe(true);
+    expect(afterStep0?.stepIndex).toBe(1);
+    expect(afterStep0?.positionMs).toBe(0);
+    expect(afterStep0?.stepTimeMs).toBe(500);
+
+    // Pause & play in room_wait stays in room_wait (never reverts to sync)
+    const paused = rm.applyScoreTransport(code, 'h1', { action: 'pause' });
+    expect(paused.ok).toBe(true);
+    if (paused.ok) {
+      expect(paused.playback.mode).toBe('room_wait');
+      expect(paused.playback.isPlaying).toBe(false);
+    }
+    const resumed = rm.applyScoreTransport(code, 'h1', { action: 'play' });
+    expect(resumed.ok).toBe(true);
+    if (resumed.ok) {
+      expect(resumed.playback.mode).toBe('room_wait');
+      expect(resumed.playback.isPlaying).toBe(true);
+      const rs = computeRoomWaitState(resumed.playback, score, resumed.playback.anchorServerTime + 1000, 2);
+      expect(rs.positionMs).toBe(500);
+      expect(rs.isWaitingAtTarget).toBe(true);
+    }
+
+    // Complete final step 1 in loop -> wraps with waitLoopWrap = true back to step 0
+    const afterLoopStep1 = rm.reportStepReady(code, 'h1', 1, true);
+    expect(afterLoopStep1?.stepIndex).toBe(0);
+    expect(afterLoopStep1?.waitLoopWrap).toBe(true);
+    expect(afterLoopStep1?.isPlaying).toBe(true);
   });
 });

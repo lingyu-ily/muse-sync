@@ -124,10 +124,12 @@ export interface RoomScorePlaybackState {
   countInBeforePlay: boolean;
   /** Host toggle allowing any room member to upload/control scores */
   allowAllControl: boolean;
-  /** Current step index in room_wait collaborative mode */
+  /** Current target step index in room_wait collaborative mode (=== steps.length when flowing tail) */
   stepIndex: number;
-  /** Current step timestamp in ms for room_wait mode */
+  /** Target stop timestamp in ms for current room_wait flow segment */
   stepTimeMs: number;
+  /** True when room_wait is flowing past loop end before wrapping to loop start */
+  waitLoopWrap?: boolean;
   /** Map of memberId -> ready for current stepIndex in room_wait mode */
   stepReadyMembers: Record<string, boolean>;
 }
