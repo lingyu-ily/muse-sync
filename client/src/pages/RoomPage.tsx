@@ -48,7 +48,12 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { audioEngine, type MemberMixerState, type SoundFontInfo } from '../audio/audioEngine.js';
+import {
+  MAX_MASTER_VOLUME_PERCENT,
+  audioEngine,
+  type MemberMixerState,
+  type SoundFontInfo,
+} from '../audio/audioEngine.js';
 import {
   loadChatSoundConfig,
   saveChatSoundConfig,
@@ -230,7 +235,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const [syncToast, setSyncToast] = useState<RoomToastNotice | null>(null);
   const [headerForcePushed, setHeaderForcePushed] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
-  const [masterVolume, setMasterVolume] = useState(85);
+  const [masterVolume, setMasterVolume] = useState(() =>
+    Math.round(audioEngine.getMasterVolume() * 100)
+  );
   const [mixerMap, setMixerMap] = useState<Record<string, MemberMixerState>>({});
   const [activityLevels, setActivityLevels] = useState<Record<string, number>>({});
   const [activeNotes, setActiveNotes] = useState<Map<number, string[]>>(() => new Map());
@@ -1780,13 +1787,16 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           </div>
 
           {/* Master Volume */}
-          <div className="hidden items-center gap-1.5 sm:flex">
+          <div
+            className="hidden items-center gap-1.5 sm:flex"
+            title={`主音量 ${masterVolume}%`}
+          >
             <Volume2 className="h-3.5 w-3.5 text-eorzea-muted" />
             <input
               type="range"
               aria-label="主音量"
               min={0}
-              max={125}
+              max={MAX_MASTER_VOLUME_PERCENT}
               value={masterVolume}
               onChange={(e) => {
                 const v = Number(e.target.value);
@@ -1795,6 +1805,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               }}
               className="w-20"
             />
+            <span
+              className={`w-9 text-right tabular-nums text-[11px] ${
+                masterVolume > 100 ? 'font-medium text-eorzea-gold' : 'text-eorzea-muted'
+              }`}
+            >
+              {masterVolume}%
+            </span>
           </div>
 
           <button

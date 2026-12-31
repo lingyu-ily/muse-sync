@@ -29,7 +29,12 @@ import {
 
 const SELECTED_SF_PREF_KEY = 'muse-sync-soundfont-id-v1';
 const REVERB_LEVEL_PREF_KEY = 'muse-sync-reverb-level-v1';
+const MASTER_VOLUME_PREF_KEY = 'muse-sync-master-volume-v1';
 const DEFAULT_CHANNEL_REVERB_SEND = 40;
+
+export const DEFAULT_MASTER_VOLUME = 0.85;
+export const MAX_MASTER_VOLUME = 2.0;
+export const MAX_MASTER_VOLUME_PERCENT = Math.round(MAX_MASTER_VOLUME * 100);
 
 export type SoundFontEngineStatus = 'idle' | 'loading' | 'sf2' | 'fallback';
 
@@ -118,6 +123,28 @@ function writeSavedReverbLevel(level: number): void {
   }
 }
 
+function readSavedMasterVolume(): number {
+  try {
+    const raw = localStorage.getItem(MASTER_VOLUME_PREF_KEY);
+    if (raw === null) return DEFAULT_MASTER_VOLUME;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.round(Math.max(0, Math.min(MAX_MASTER_VOLUME, parsed)) * 100) / 100;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_MASTER_VOLUME;
+}
+
+function writeSavedMasterVolume(vol: number): void {
+  try {
+    localStorage.setItem(MASTER_VOLUME_PREF_KEY, String(vol));
+  } catch {
+    // ignore
+  }
+}
+
 function isValidRiffSoundFont(buffer: ArrayBuffer): boolean {
   if (buffer.byteLength < 1024) return false;
   const view = new Uint8Array(buffer, 0, 12);
@@ -160,7 +187,7 @@ export class MuseAudioEngine {
   private fallback: FallbackSynth | null = null;
   private recorder: EnsembleRecorder | null = null;
 
-  private masterVolume = 0.85;
+  private masterVolume = readSavedMasterVolume();
   private reverbLevel = readSavedReverbLevel();
   private sfInfo: SoundFontInfo = {
     status: 'idle',
@@ -292,11 +319,11 @@ export class MuseAudioEngine {
     masterGain.gain.value = this.masterVolume;
 
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -10;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 4;
-    compressor.attack.value = 0.005;
-    compressor.release.value = 0.15;
+    compressor.threshold.value = -4;
+    compressor.knee.value = 10;
+    compressor.ratio.value = 10;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.12;
 
     masterGain.connect(compressor);
     compressor.connect(ctx.destination);
@@ -1231,8 +1258,18 @@ export class MuseAudioEngine {
     this.fallback?.removeChannel(memberId);
   }
 
+  getMasterVolume(): number {
+    return this.masterVolume;
+  }
+
   setMasterVolume(vol: number): void {
-    this.masterVolume = Math.max(0, Math.min(1.5, vol));
+    const clamped = Math.max(
+      0,
+      Math.min(MAX_MASTER_VOLUME, Number.isFinite(vol) ? vol : DEFAULT_MASTER_VOLUME)
+    );
+    const rounded = Math.round(clamped * 100) / 100;
+    this.masterVolume = rounded;
+    writeSavedMasterVolume(rounded);
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.015);
     }
