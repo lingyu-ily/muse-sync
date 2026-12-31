@@ -9,6 +9,8 @@ import type {
 
 export type MemberRole = 'performer' | 'listener';
 
+export type MemberConnectionStatus = 'online' | 'reconnecting';
+
 export type RoomSoundFontSource = 'catalog' | 'server-local' | 'user-custom';
 
 export type MemberSoundFontSource = RoomSoundFontSource | 'fallback';
@@ -25,6 +27,7 @@ export interface MemberState {
   isHost: boolean;
   color: string;
   pingMs: number;
+  connectionStatus?: MemberConnectionStatus;
 }
 
 export interface MetronomeState {
@@ -98,6 +101,7 @@ export interface RoomFullState {
   code: string;
   settings: RoomSettings;
   selfId: string;
+  resumeToken?: string;
   members: MemberState[];
   metronome: MetronomeState;
   readyCheck: ReadyCheckState | null;
@@ -115,6 +119,7 @@ export type ClientMessage =
       code: string;
       nickname: string;
       password?: string;
+      resumeToken?: string;
       instrument?: FfxivInstrumentId;
       sustainRelease?: SustainReleaseInput;
       soundfontId?: string | null;

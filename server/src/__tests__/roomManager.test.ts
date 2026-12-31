@@ -520,4 +520,129 @@ describe('RoomManager', () => {
     expect(byId.get('m3')?.soundfontSource).toBe('fallback');
     expect(byId.get('m4')?.soundfontName).toBeNull();
   });
+
+  it('preserves seat, host role, and bypasses password/lock/full during grace period without chat spam', () => {
+    const rm = new RoomManager({ disconnectGraceMs: 180_000 });
+    const created = rm.createRoom({
+      name: '掛房保活測試',
+      isPublic: false,
+      password: 'secret',
+      maxPlayers: 2,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+
+    const host = rm.joinRoom('h1', {
+      code,
+      nickname: '房主',
+      password: 'secret',
+      instrument: 'piano',
+      role: 'performer',
+    });
+    const guest = rm.joinRoom('g1', {
+      code,
+      nickname: '團員',
+      password: 'secret',
+      role: 'listener',
+    });
+    expect(host.ok && guest.ok).toBe(true);
+    if (!host.ok || !guest.ok) return;
+
+    const hostToken = host.state.resumeToken;
+    expect(typeof hostToken).toBe('string');
+    expect(hostToken!.length).toBeGreaterThan(10);
+
+    // Host locks room (now locked AND at maxPlayers=2 AND password-protected)
+    rm.updateSettings(code, 'h1', { isLocked: true });
+    const chatCountBeforeDisconnect = rm.joinRoom('dup-check', {
+      code,
+      nickname: '複製分頁',
+      resumeToken: hostToken,
+    });
+    // Duplicated tab presenting an actively-online seat's token MUST NOT hijack it
+    expect(chatCountBeforeDisconnect.ok).toBe(false);
+    if (!chatCountBeforeDisconnect.ok) {
+      expect(chatCountBeforeDisconnect.code).toBe('ROOM_LOCKED');
+    }
+
+    // Host's tab is frozen/disconnected -> enters grace period, keeps host crown
+    const grace = rm.markMemberDisconnected(code, 'h1');
+    expect(grace.mode).toBe('grace');
+    if (grace.mode === 'grace') {
+      expect(grace.member.isHost).toBe(true);
+      expect(grace.member.connectionStatus).toBe('reconnecting');
+    }
+    expect(rm.getMember(code, 'h1')?.isHost).toBe(true);
+    expect(rm.getMember(code, 'g1')?.isHost).toBe(false);
+
+    // Host cannot be manually transferred to a reconnecting member
+    // (First test in reverse by putting g1 in grace too, or verify h1 resumes cleanly)
+    const resumed = rm.joinRoom('new-socket-id', {
+      code,
+      nickname: '房主',
+      resumeToken: hostToken,
+      // Intentionally omit password to simulate hard tab discard/reload
+    });
+    expect(resumed.ok).toBe(true);
+    if (!resumed.ok) return;
+
+    expect(resumed.resumed).toBe(true);
+    expect(resumed.memberId).toBe('h1');
+    expect(resumed.state.selfId).toBe('h1');
+    expect(resumed.member.isHost).toBe(true);
+    expect(resumed.member.connectionStatus).toBe('online');
+    expect(resumed.systemMessage).toBeUndefined();
+    // No extra leave/join chat messages were emitted during disconnect & resume
+    const joinLeaveMsgs = resumed.state.chatHistory.filter(
+      (m) => m.text.includes('離開了房間') || m.text.includes('加入了房間')
+    );
+    expect(joinLeaveMsgs).toHaveLength(2); // only initial host + guest joins
+
+    rm.stopCleanupLoop();
+  });
+
+  it('expires grace period, transfers host preferentially to online members, and allows kicking reconnecting members', async () => {
+    const expiredEvents: string[] = [];
+    const rm = new RoomManager({
+      disconnectGraceMs: 40,
+      onMemberGraceExpired: (evt) => {
+        expiredEvents.push(`${evt.memberId}->${evt.newHost?.id ?? 'none'}`);
+      },
+    });
+    const created = rm.createRoom({ name: '逾時與踢人測試', maxPlayers: 4 });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+
+    const h1 = rm.joinRoom('h1', { code, nickname: '原房主' });
+    const m2 = rm.joinRoom('m2', { code, nickname: '休眠二號' });
+    const m3 = rm.joinRoom('m3', { code, nickname: '在線三號' });
+    expect(h1.ok && m2.ok && m3.ok).toBe(true);
+    if (!h1.ok || !m2.ok || !m3.ok) return;
+
+    // Put m2 into grace period -> host cannot transfer to reconnecting m2, but can kick m2
+    rm.markMemberDisconnected(code, 'm2');
+    const badTransfer = rm.transferHost(code, 'h1', 'm2');
+    expect(badTransfer.ok).toBe(false);
+
+    // Kick m2 while in grace period -> m2 is removed and its token is invalidated
+    const kicked = rm.kickMember(code, 'h1', 'm2');
+    expect(kicked.ok).toBe(true);
+    expect(rm.getMember(code, 'm2')).toBeNull();
+
+    // Re-add m4 in grace period before m3 (order: h1, m3 online, m4 reconnecting -> test m4 before m3)
+    const m4 = rm.joinRoom('m4', { code, nickname: '在線四號' });
+    expect(m4.ok).toBe(true);
+
+    // Put h1 into grace period and let it expire -> host transfers to online m3
+    rm.markMemberDisconnected(code, 'h1');
+    await new Promise((r) => setTimeout(r, 90));
+
+    expect(rm.getMember(code, 'h1')).toBeNull();
+    expect(rm.getMember(code, 'm3')?.isHost).toBe(true);
+    expect(expiredEvents).toEqual(['h1->m3']);
+
+    rm.stopCleanupLoop();
+  });
 });

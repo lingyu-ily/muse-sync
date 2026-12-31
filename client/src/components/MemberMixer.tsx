@@ -192,20 +192,25 @@ export function MemberMixer(props: MemberMixerProps) {
           const inst = getInstrument(member.instrument);
           const level = activityLevels[member.id] ?? 0;
           const isSelf = member.id === selfId;
+          const isReconnecting = member.connectionStatus === 'reconnecting';
           const sfDisplay = resolveMemberSoundFontDisplay(member, isSelf, sfInfo, roomSoundFont);
 
           return (
             <div
               key={member.id}
-              className="rounded border border-eorzea-border/60 bg-eorzea-bg/50 px-2.5 py-2"
+              className={`rounded border px-2.5 py-2 transition-opacity duration-150 ${
+                isReconnecting
+                  ? 'border-amber-500/40 bg-eorzea-bg/35 opacity-70'
+                  : 'border-eorzea-border/60 bg-eorzea-bg/50'
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <span
                     className="h-2.5 w-2.5 shrink-0 rounded-full"
                     style={{
-                      backgroundColor: member.color,
-                      boxShadow: level > 0.06 ? `0 0 8px ${member.color}` : undefined,
+                      backgroundColor: isReconnecting ? '#F59E0B' : member.color,
+                      boxShadow: !isReconnecting && level > 0.06 ? `0 0 8px ${member.color}` : undefined,
                     }}
                   />
                   <div className="min-w-0">
@@ -225,14 +230,25 @@ export function MemberMixer(props: MemberMixerProps) {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="tabular-nums text-[11px] text-eorzea-muted">{member.pingMs} ms</span>
+                  {isReconnecting ? (
+                    <span
+                      title="成員分頁休眠或連線暫時中斷，系統正保留席位等待重連"
+                      className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+                    >
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                      暫離／重連中
+                    </span>
+                  ) : (
+                    <span className="tabular-nums text-[11px] text-eorzea-muted">{member.pingMs} ms</span>
+                  )}
                   {amHost && !isSelf && (
                     <>
                       <button
                         type="button"
-                        title="移交房主權限"
+                        disabled={isReconnecting}
+                        title={isReconnecting ? '該成員暫離重連中，無法移交房主' : '移交房主權限'}
                         onClick={() => onTransferHost(member.id)}
-                        className="rounded p-1 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-goldBright"
+                        className="rounded p-1 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-goldBright disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <Crown className="h-3.5 w-3.5" />
                       </button>

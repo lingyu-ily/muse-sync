@@ -51,6 +51,18 @@ const MAX_CHAT_HISTORY = 100;
 const MAX_SCORES_PER_ROOM = 12;
 const READY_CHECK_DURATION_MS = 20_000;
 const EMPTY_ROOM_TTL_MS = 60_000;
+export const DEFAULT_DISCONNECT_GRACE_MS = 180_000;
+
+export interface MemberGraceExpiredEvent {
+  code: string;
+  memberId: string;
+  member: MemberState;
+  newHost?: MemberState;
+  soundfontState?: RoomSoundFontState;
+  systemMessage: ChatMessage;
+  scoreState: RoomScoreState | null;
+  roomEmpty: boolean;
+}
 
 export interface CreateRoomInput {
   name: string;
@@ -63,6 +75,7 @@ export interface JoinRoomInput {
   code: string;
   nickname: string;
   password?: string;
+  resumeToken?: string;
   instrument?: FfxivInstrumentId;
   sustainRelease?: SustainReleaseInput;
   soundfontId?: string | null;
@@ -77,6 +90,9 @@ interface InternalRoom {
   passwordSalt: string | null;
   passwordHash: string | null;
   members: Map<string, MemberState>;
+  memberResumeTokens: Map<string, string>;
+  resumeTokenToMemberId: Map<string, string>;
+  graceTimers: Map<string, ReturnType<typeof setTimeout>>;
   metronome: MetronomeState;
   readyCheck: ReadyCheckState | null;
   readyCheckTimer: ReturnType<typeof setTimeout> | null;
@@ -94,7 +110,9 @@ interface InternalRoom {
 export interface RoomManagerOptions {
   maxRooms?: number;
   defaultMaxPlayers?: number;
+  disconnectGraceMs?: number;
   onReadyCheckExpired?: (code: string, readyCheck: ReadyCheckState | null, sysMsg: ChatMessage) => void;
+  onMemberGraceExpired?: (event: MemberGraceExpiredEvent) => void;
 }
 
 function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
@@ -209,13 +227,45 @@ export class RoomManager {
   private readonly rooms = new Map<string, InternalRoom>();
   private readonly maxRooms: number;
   private readonly defaultMaxPlayers: number;
+  private readonly disconnectGraceMs: number;
   private readonly onReadyCheckExpired?: RoomManagerOptions['onReadyCheckExpired'];
+  private onMemberGraceExpired?: RoomManagerOptions['onMemberGraceExpired'];
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: RoomManagerOptions = {}) {
     this.maxRooms = Math.max(1, options.maxRooms ?? 100);
     this.defaultMaxPlayers = Math.max(2, Math.min(16, options.defaultMaxPlayers ?? 8));
+    this.disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS);
     this.onReadyCheckExpired = options.onReadyCheckExpired;
+    this.onMemberGraceExpired = options.onMemberGraceExpired;
+  }
+
+  setOnMemberGraceExpired(callback?: (event: MemberGraceExpiredEvent) => void): void {
+    this.onMemberGraceExpired = callback;
+  }
+
+  private clearRoomTimers(room: InternalRoom): void {
+    if (room.readyCheckTimer) {
+      clearTimeout(room.readyCheckTimer);
+      room.readyCheckTimer = null;
+    }
+    for (const timer of room.graceTimers.values()) {
+      clearTimeout(timer);
+    }
+    room.graceTimers.clear();
+  }
+
+  private clearMemberSessionArtifacts(room: InternalRoom, memberId: string): void {
+    const graceTimer = room.graceTimers.get(memberId);
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      room.graceTimers.delete(memberId);
+    }
+    const token = room.memberResumeTokens.get(memberId);
+    if (token) {
+      room.memberResumeTokens.delete(memberId);
+      room.resumeTokenToMemberId.delete(token);
+    }
   }
 
   startCleanupLoop(): void {
@@ -232,10 +282,7 @@ export class RoomManager {
       this.cleanupTimer = null;
     }
     for (const room of this.rooms.values()) {
-      if (room.readyCheckTimer) {
-        clearTimeout(room.readyCheckTimer);
-        room.readyCheckTimer = null;
-      }
+      this.clearRoomTimers(room);
     }
   }
 
@@ -243,7 +290,7 @@ export class RoomManager {
     let removed = 0;
     for (const [code, room] of this.rooms.entries()) {
       if (room.members.size === 0 && room.emptySince !== null && now - room.emptySince >= EMPTY_ROOM_TTL_MS) {
-        if (room.readyCheckTimer) clearTimeout(room.readyCheckTimer);
+        this.clearRoomTimers(room);
         this.rooms.delete(code);
         removed++;
       }
@@ -311,6 +358,9 @@ export class RoomManager {
       passwordSalt: hashed?.salt ?? null,
       passwordHash: hashed?.hash ?? null,
       members: new Map(),
+      memberResumeTokens: new Map(),
+      resumeTokenToMemberId: new Map(),
+      graceTimers: new Map(),
       metronome: {
         enabled: false,
         bpm: 120,
@@ -355,12 +405,64 @@ export class RoomManager {
     memberId: string,
     input: JoinRoomInput
   ):
-    | { ok: true; state: RoomFullState; member: MemberState; systemMessage: ChatMessage }
+    | {
+        ok: true;
+        resumed: boolean;
+        memberId: string;
+        state: RoomFullState;
+        member: MemberState;
+        systemMessage?: ChatMessage;
+      }
     | { ok: false; code: string; message: string } {
     const code = input.code.trim().toUpperCase();
     const room = this.rooms.get(code);
     if (!room) {
       return { ok: false, code: 'ROOM_NOT_FOUND', message: '找不到此房間，請確認房間代碼是否正確。' };
+    }
+
+    // Attempt seamless seat resumption when a valid resumeToken targets a member currently in grace period.
+    // Bypasses lock, capacity, and password checks because the seat was already admitted.
+    // Deliberately refuses to hijack an actively 'online' seat (e.g. duplicated browser tab).
+    const trimmedResumeToken = typeof input.resumeToken === 'string' ? input.resumeToken.trim() : '';
+    if (trimmedResumeToken) {
+      const existingMemberId = room.resumeTokenToMemberId.get(trimmedResumeToken);
+      const existingMember = existingMemberId ? room.members.get(existingMemberId) : undefined;
+      if (existingMemberId && existingMember && existingMember.connectionStatus === 'reconnecting') {
+        const graceTimer = room.graceTimers.get(existingMemberId);
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          room.graceTimers.delete(existingMemberId);
+        }
+
+        existingMember.connectionStatus = 'online';
+        if (input.instrument && isValidInstrumentId(input.instrument)) {
+          existingMember.instrument = input.instrument;
+        }
+        if (input.sustainRelease !== undefined && isValidSustainRelease(input.sustainRelease)) {
+          existingMember.sustainRelease = normalizeSustainRelease(input.sustainRelease);
+        }
+        if (input.soundfontSource !== undefined) {
+          const sf = normalizeMemberSoundFont(input);
+          existingMember.soundfontId = sf.soundfontId;
+          existingMember.soundfontName = sf.soundfontName;
+          existingMember.soundfontSource = sf.soundfontSource;
+        }
+        if (input.nickname && input.nickname.trim().length > 0) {
+          existingMember.nickname = sanitizeNickname(input.nickname);
+          if (existingMember.isHost) {
+            room.soundfont.hostName = existingMember.nickname;
+          }
+        }
+        room.emptySince = null;
+
+        return {
+          ok: true,
+          resumed: true,
+          memberId: existingMemberId,
+          state: this.toFullState(room, existingMemberId),
+          member: { ...existingMember },
+        };
+      }
     }
 
     if (room.settings.isLocked) {
@@ -399,9 +501,13 @@ export class RoomManager {
       isHost,
       color,
       pingMs: 0,
+      connectionStatus: 'online',
     };
 
+    const resumeToken = crypto.randomBytes(24).toString('base64url');
     room.members.set(memberId, member);
+    room.memberResumeTokens.set(memberId, resumeToken);
+    room.resumeTokenToMemberId.set(resumeToken, memberId);
     room.emptySince = null;
     if (isHost) {
       room.soundfont.hostName = member.nickname;
@@ -415,9 +521,84 @@ export class RoomManager {
 
     return {
       ok: true,
+      resumed: false,
+      memberId,
       state: this.toFullState(room, memberId),
-      member,
+      member: { ...member },
       systemMessage: sysMsg,
+    };
+  }
+
+  markMemberDisconnected(
+    codeRaw: string,
+    memberId: string
+  ):
+    | { mode: 'noop' }
+    | {
+        mode: 'grace';
+        member: MemberState;
+        playback?: RoomScorePlaybackState;
+      }
+    | {
+        mode: 'left';
+        leaveResult: ReturnType<RoomManager['leaveRoom']>;
+      } {
+    const code = codeRaw.trim().toUpperCase();
+    const room = this.rooms.get(code);
+    if (!room) return { mode: 'noop' };
+
+    const member = room.members.get(memberId);
+    if (!member) return { mode: 'noop' };
+
+    if (this.disconnectGraceMs <= 0) {
+      return { mode: 'left', leaveResult: this.leaveRoom(code, memberId) };
+    }
+
+    if (member.connectionStatus === 'reconnecting') {
+      return { mode: 'noop' };
+    }
+
+    member.connectionStatus = 'reconnecting';
+
+    const existingTimer = room.graceTimers.get(memberId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+
+    const timer = setTimeout(() => {
+      room.graceTimers.delete(memberId);
+      const currentRoom = this.rooms.get(code);
+      const currentMember = currentRoom?.members.get(memberId);
+      if (!currentRoom || !currentMember || currentMember.connectionStatus !== 'reconnecting') {
+        return;
+      }
+      const leaveRes = this.leaveRoom(code, memberId);
+      if (leaveRes.member && leaveRes.systemMessage) {
+        this.onMemberGraceExpired?.({
+          code,
+          memberId,
+          member: leaveRes.member,
+          newHost: leaveRes.newHost,
+          soundfontState: leaveRes.soundfontState,
+          systemMessage: leaveRes.systemMessage,
+          scoreState: this.getScoreState(code),
+          roomEmpty: leaveRes.roomEmpty,
+        });
+      }
+    }, this.disconnectGraceMs);
+    timer.unref();
+    room.graceTimers.set(memberId, timer);
+
+    let playback: RoomScorePlaybackState | undefined;
+    if (room.scorePlayback.mode === 'room_wait') {
+      this.maybeAdvanceRoomWaitStep(room);
+      playback = this.clonePlayback(room.scorePlayback);
+    }
+
+    return {
+      mode: 'grace',
+      member: { ...member },
+      playback,
     };
   }
 
@@ -438,6 +619,7 @@ export class RoomManager {
     const member = room.members.get(memberId);
     if (!member) return { roomEmpty: room.members.size === 0 };
 
+    this.clearMemberSessionArtifacts(room, memberId);
     room.members.delete(memberId);
     room.scoreTrackAssignments.delete(memberId);
     delete room.scorePlayback.stepReadyMembers[memberId];
@@ -449,7 +631,10 @@ export class RoomManager {
     let newHost: MemberState | undefined;
     let soundfontState: RoomSoundFontState | undefined;
     if (member.isHost && room.members.size > 0) {
-      const next = room.members.values().next().value;
+      // Prefer handing host to an actively online member; fall back to first member if all are reconnecting.
+      const next =
+        Array.from(room.members.values()).find((m) => m.connectionStatus !== 'reconnecting') ??
+        room.members.values().next().value;
       if (next) {
         next.isHost = true;
         newHost = next;
@@ -679,9 +864,13 @@ export class RoomManager {
     const target = room.members.get(targetId);
     if (!target) return { ok: false, message: '找不到目標成員' };
 
+    this.clearMemberSessionArtifacts(room, targetId);
     room.members.delete(targetId);
     room.scoreTrackAssignments.delete(targetId);
     delete room.scorePlayback.stepReadyMembers[targetId];
+    if (room.readyCheck && room.readyCheck.active) {
+      delete room.readyCheck.responses[targetId];
+    }
     if (room.scorePlayback.mode === 'room_wait') {
       this.maybeAdvanceRoomWaitStep(room);
     }
@@ -709,6 +898,9 @@ export class RoomManager {
     if (!room || !actor || !target) return { ok: false, message: '找不到成員' };
     if (!actor.isHost) return { ok: false, message: '僅有房主可以轉移房主權限' };
     if (actorId === targetId) return { ok: false, message: '你已經是房主' };
+    if (target.connectionStatus === 'reconnecting') {
+      return { ok: false, message: '該成員目前暫離重連中，無法移交房主權限' };
+    }
 
     actor.isHost = false;
     target.isHost = true;
@@ -1636,7 +1828,10 @@ export class RoomManager {
     if (!currentStep) return;
 
     const stepTrackIds = new Set(currentStep.notes.map((n) => n.trackId));
-    const performers = Array.from(room.members.values()).filter((m) => m.role === 'performer');
+    // Exclude temporarily reconnecting performers so a hibernated tab does not block online players
+    const performers = Array.from(room.members.values()).filter(
+      (m) => m.role === 'performer' && m.connectionStatus !== 'reconnecting'
+    );
     if (performers.length === 0) return;
 
     // Required performers = performers whose claimed tracks have notes at this step.
@@ -1764,6 +1959,7 @@ export class RoomManager {
       code: room.code,
       settings: { ...room.settings },
       selfId,
+      resumeToken: room.memberResumeTokens.get(selfId),
       members: Array.from(room.members.values()).map((m) => ({ ...m })),
       metronome: { ...room.metronome },
       readyCheck: room.readyCheck

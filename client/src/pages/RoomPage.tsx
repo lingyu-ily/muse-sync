@@ -109,6 +109,38 @@ interface RoomToastNotice {
 }
 
 const PREFS_KEY = 'muse-sync-prefs-v1';
+const RESUME_TOKEN_PREFIX = 'muse-sync-resume-v1:';
+
+function getResumeTokenKey(roomCode: string): string {
+  return `${RESUME_TOKEN_PREFIX}${roomCode.trim().toUpperCase()}`;
+}
+
+function loadResumeToken(roomCode: string): string | null {
+  try {
+    const raw = sessionStorage.getItem(getResumeTokenKey(roomCode));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    return typeof parsed.token === 'string' && parsed.token.trim().length > 0 ? parsed.token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveResumeToken(roomCode: string, token: string): void {
+  try {
+    sessionStorage.setItem(getResumeTokenKey(roomCode), JSON.stringify({ token, savedAt: Date.now() }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearResumeToken(roomCode: string): void {
+  try {
+    sessionStorage.removeItem(getResumeTokenKey(roomCode));
+  } catch {
+    // ignore
+  }
+}
 
 interface StoredPrefs {
   instrument?: FfxivInstrumentId;
@@ -296,6 +328,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const isHostRef = useRef(false);
   const settingsRef = useRef<RoomSettings | null>(null);
   const verifiedPasswordRef = useRef<string | undefined>(initialPassword);
+  const resumeTokenRef = useRef<string | null>(loadResumeToken(roomCode));
   const roleRef = useRef<MemberRole>('performer');
   const prevWsStatusRef = useRef<WsConnectionStatus>('connecting');
   const hadDisconnectedInRoomRef = useRef(false);
@@ -411,6 +444,49 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const unlockAudio = useCallback(async () => {
     await audioEngine.ensureInitialized();
     setAudioUnlocked(true);
+  }, []);
+
+  const handleLeaveRoom = useCallback(() => {
+    clearResumeToken(roomCode);
+    resumeTokenRef.current = null;
+    onLeave();
+  }, [onLeave, roomCode]);
+
+  // Hold a per-tab Web Lock while inside a room to signal Chromium Page Freezing not to freeze this tab.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.locks?.request) return;
+    let releaseLock: (() => void) | null = null;
+    let cancelled = false;
+    const lockName = `muse-sync-room-${roomCode}-${Math.random().toString(36).slice(2, 10)}`;
+
+    void navigator.locks
+      .request(lockName, { mode: 'exclusive' }, () => {
+        if (cancelled) return;
+        return new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      releaseLock?.();
+      releaseLock = null;
+    };
+  }, [roomCode]);
+
+  // Automatically resume AudioContext if browser suspended it while in background.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void audioEngine.resumeIfSuspended().then((running) => {
+          if (running) setAudioUnlocked(true);
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
   const showSyncToast = useCallback(
@@ -630,11 +706,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       setJoinError(null);
       setNeedPassword(false);
       const initialSf = extractMemberSoundFont(audioEngine.getStatus());
+      const resumeToken = resumeTokenRef.current ?? loadResumeToken(roomCode) ?? undefined;
       wsRef.current?.send({
         type: 'room:join',
         code: roomCode,
         nickname,
         password: pw,
+        resumeToken,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
         soundfontId: initialSf.soundfontId,
@@ -696,6 +774,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           setRecreateError(null);
           setJoinError(null);
           setNeedPassword(false);
+          if (msg.state.resumeToken) {
+            resumeTokenRef.current = msg.state.resumeToken;
+            saveResumeToken(roomCode, msg.state.resumeToken);
+          }
           setSelfId(msg.state.selfId);
           setSettings(msg.state.settings);
           setMembers(msg.state.members);
@@ -749,6 +831,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               client.getConnectionState().serverRestarted || sawServerRestartInRoomRef.current;
             hadDisconnectedInRoomRef.current = false;
             client.clearServerRestarted();
+            if (msg.code === 'ROOM_NOT_FOUND') {
+              clearResumeToken(roomCode);
+              resumeTokenRef.current = null;
+            }
             audioEngine.allNotesOff();
             activeNotesByMemberRef.current.clear();
             rebuildActiveNotesVisual();
@@ -771,7 +857,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         case 'room:kicked': {
           audioEngine.allNotesOff();
           alert(msg.reason);
-          onLeave();
+          handleLeaveRoom();
           break;
         }
         case 'member:joined': {
@@ -921,11 +1007,13 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
 
     client.connect(() => {
       const initialSf = extractMemberSoundFont(audioEngine.getStatus());
+      const resumeToken = resumeTokenRef.current ?? loadResumeToken(roomCode) ?? undefined;
       client.send({
         type: 'room:join',
         code: roomCode,
         nickname,
         password: verifiedPasswordRef.current,
+        resumeToken,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
         soundfontId: initialSf.soundfontId,
@@ -944,9 +1032,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     };
   }, [
     applyHostSoundFontLocally,
+    handleLeaveRoom,
     initialPassword,
     nickname,
-    onLeave,
     pushRecentNoteVisual,
     rebuildActiveNotesVisual,
     roomCode,
@@ -1538,7 +1626,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           )}
           <button
             type="button"
-            onClick={onLeave}
+            onClick={handleLeaveRoom}
             className="mt-4 w-full rounded border border-eorzea-border py-2 text-sm text-eorzea-muted hover:text-eorzea-ivory"
           >
             返回合奏大廳
@@ -1822,7 +1910,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
 
           <button
             type="button"
-            onClick={onLeave}
+            onClick={handleLeaveRoom}
             className="flex items-center gap-1 rounded border border-eorzea-border px-2.5 py-1 text-eorzea-muted transition-colors duration-150 hover:border-red-500/50 hover:text-red-300"
           >
             <LogOut className="h-3.5 w-3.5" />
@@ -1837,7 +1925,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           connectionState={connState}
           context="room"
           onReconnectNow={() => wsRef.current?.reconnectNow()}
-          onLeaveRoom={onLeave}
+          onLeaveRoom={handleLeaveRoom}
         />
       )}
 
@@ -2245,7 +2333,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
                 type="button"
-                onClick={onLeave}
+                onClick={handleLeaveRoom}
                 className={`flex items-center justify-center gap-1.5 rounded px-4 py-2 text-sm font-semibold transition-colors duration-150 ${
                   roomClosedNotice.reason === 'server_restarted' && isHost
                     ? 'border border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold/60'

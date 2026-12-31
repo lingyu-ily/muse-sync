@@ -19,12 +19,25 @@ const activeServers: TestServer[] = [];
 
 async function startTestServer(
   serverInstanceId?: string,
-  soundFontManager?: SoundFontManager
+  soundFontManager?: SoundFontManager,
+  config?: {
+    disconnectGraceMs?: number;
+    heartbeatIntervalMs?: number;
+    heartbeatTimeoutMs?: number;
+  }
 ): Promise<TestServer> {
   const server = http.createServer();
   const wss = new WebSocketServer({ server, path: '/ws' });
-  const roomManager = new RoomManager({ maxRooms: 10, defaultMaxPlayers: 8 });
-  const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager, { serverInstanceId });
+  const roomManager = new RoomManager({
+    maxRooms: 10,
+    defaultMaxPlayers: 8,
+    disconnectGraceMs: config?.disconnectGraceMs,
+  });
+  const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager, {
+    serverInstanceId,
+    heartbeatIntervalMs: config?.heartbeatIntervalMs,
+    heartbeatTimeoutMs: config?.heartbeatTimeoutMs,
+  });
 
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -336,5 +349,167 @@ describe('WebSocket Disconnect & Server Restart Signaling', () => {
 
     host.ws.close();
     member.ws.close();
+  });
+
+  it('holds seat on unexpected disconnect and seamlessly resumes via resumeToken without chat spam', async () => {
+    const srv = await startTestServer('boot-grace-resume', undefined, {
+      disconnectGraceMs: 10_000,
+    });
+    const created = srv.roomManager.createRoom({
+      name: '防休眠合奏房',
+      isPublic: false,
+      password: 'ffxiv',
+      maxPlayers: 2,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+
+    const host = connectClient(srv.url);
+    const guest = connectClient(srv.url);
+    await Promise.all([
+      host.waitForMessage((m) => m.type === 'server:hello'),
+      guest.waitForMessage((m) => m.type === 'server:hello'),
+    ]);
+
+    host.ws.send(JSON.stringify({ type: 'room:join', code, nickname: '房主甲', password: 'ffxiv' }));
+    const hostState = await host.waitForMessage((m) => m.type === 'room:state');
+    expect(hostState.type).toBe('room:state');
+    if (hostState.type !== 'room:state') return;
+    const hostId = hostState.state.selfId;
+    const resumeToken = hostState.state.resumeToken;
+    expect(resumeToken).toBeTruthy();
+
+    guest.ws.send(JSON.stringify({ type: 'room:join', code, nickname: '團員乙', password: 'ffxiv' }));
+    await Promise.all([
+      guest.waitForMessage((m) => m.type === 'room:state'),
+      host.waitForMessage((m) => m.type === 'member:joined'),
+    ]);
+
+    // Lock room while full (2/2)
+    host.ws.send(JSON.stringify({ type: 'room:update_settings', isLocked: true }));
+    await guest.waitForMessage((m) => m.type === 'room:settings_updated');
+
+    const chatCountBeforeDrop = guest.messages.filter((m) => m.type === 'chat:message').length;
+
+    // Simulate unexpected browser tab freeze / socket drop (no room:leave sent)
+    host.ws.terminate();
+
+    const [allNotesOff, reconnectingUpdate] = await Promise.all([
+      guest.waitForMessage((m) => m.type === 'midi:all_notes_off' && m.senderId === hostId),
+      guest.waitForMessage(
+        (m) =>
+          m.type === 'member:updated' &&
+          m.member.id === hostId &&
+          m.member.connectionStatus === 'reconnecting'
+      ),
+    ]);
+    expect(allNotesOff.type).toBe('midi:all_notes_off');
+    expect(reconnectingUpdate.type).toBe('member:updated');
+    expect(guest.messages.some((m) => m.type === 'member:left')).toBe(false);
+
+    // Reconnect from reloaded/unfrozen tab using resumeToken (no password, room locked & full)
+    const hostResumed = connectClient(srv.url);
+    await hostResumed.waitForMessage((m) => m.type === 'server:hello');
+    hostResumed.ws.send(
+      JSON.stringify({
+        type: 'room:join',
+        code,
+        nickname: '房主甲',
+        resumeToken,
+      })
+    );
+
+    const [resumedState, onlineUpdate] = await Promise.all([
+      hostResumed.waitForMessage((m) => m.type === 'room:state'),
+      guest.waitForMessage(
+        (m) =>
+          m.type === 'member:updated' &&
+          m.member.id === hostId &&
+          m.member.connectionStatus === 'online'
+      ),
+    ]);
+    expect(resumedState.type).toBe('room:state');
+    if (resumedState.type === 'room:state') {
+      expect(resumedState.state.selfId).toBe(hostId);
+      expect(resumedState.state.members.find((m) => m.id === hostId)?.isHost).toBe(true);
+    }
+    expect(onlineUpdate.type).toBe('member:updated');
+    // Zero extra chat messages emitted during brief disconnect + resume
+    expect(guest.messages.filter((m) => m.type === 'chat:message').length).toBe(chatCountBeforeDrop);
+
+    // Explicit room:leave bypasses grace period and immediately notifies the room
+    hostResumed.ws.send(JSON.stringify({ type: 'room:leave' }));
+    const leftMsg = await guest.waitForMessage((m) => m.type === 'member:left' && m.memberId === hostId);
+    expect(leftMsg.type).toBe('member:left');
+
+    hostResumed.ws.close();
+    guest.ws.close();
+  });
+
+  it('broadcasts member:left and host transfer after grace period expires', async () => {
+    const srv = await startTestServer('boot-grace-expire', undefined, {
+      disconnectGraceMs: 80,
+    });
+    const created = srv.roomManager.createRoom({ name: '逾時移交房', isPublic: true });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+
+    const host = connectClient(srv.url);
+    const guest = connectClient(srv.url);
+    await Promise.all([
+      host.waitForMessage((m) => m.type === 'server:hello'),
+      guest.waitForMessage((m) => m.type === 'server:hello'),
+    ]);
+
+    host.ws.send(JSON.stringify({ type: 'room:join', code, nickname: '房主' }));
+    const hostState = await host.waitForMessage((m) => m.type === 'room:state');
+    const hostId = hostState.type === 'room:state' ? hostState.state.selfId : '';
+
+    guest.ws.send(JSON.stringify({ type: 'room:join', code, nickname: '團員' }));
+    const guestState = await guest.waitForMessage((m) => m.type === 'room:state');
+    const guestId = guestState.type === 'room:state' ? guestState.state.selfId : '';
+
+    host.ws.terminate();
+    await guest.waitForMessage(
+      (m) => m.type === 'member:updated' && m.member.id === hostId && m.member.connectionStatus === 'reconnecting'
+    );
+
+    const leftAfterGrace = await guest.waitForMessage(
+      (m) => m.type === 'member:left' && m.memberId === hostId
+    );
+    expect(leftAfterGrace.type).toBe('member:left');
+    if (leftAfterGrace.type === 'member:left') {
+      expect(leftAfterGrace.newHostId).toBe(guestId);
+    }
+
+    guest.ws.close();
+  });
+
+  it('keeps connection alive across heartbeat ticks via client messages and respects heartbeatTimeoutMs', async () => {
+    const srv = await startTestServer('boot-heartbeat', undefined, {
+      disconnectGraceMs: 5_000,
+      heartbeatIntervalMs: 250,
+      heartbeatTimeoutMs: 700,
+    });
+    const created = srv.roomManager.createRoom({ name: '心跳容錯測試', isPublic: true });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+
+    const c1 = connectClient(srv.url);
+    await c1.waitForMessage((m) => m.type === 'server:hello');
+    c1.ws.send(JSON.stringify({ type: 'room:join', code, nickname: '心跳測試員' }));
+    await c1.waitForMessage((m) => m.type === 'room:state');
+
+    // Sending sync:ping keeps connection alive cleanly beyond heartbeatTimeoutMs
+    for (let i = 0; i < 4; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      c1.ws.send(JSON.stringify({ type: 'sync:ping', clientTime: Date.now() }));
+    }
+    expect(c1.ws.readyState).toBe(WebSocket.OPEN);
+
+    c1.ws.close();
   });
 });

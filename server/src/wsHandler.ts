@@ -15,11 +15,17 @@ interface ClientContext {
   roomCode: string | null;
   lastChatAt: number;
   lastPingRtt: number;
-  isAlive: boolean;
+  lastActivityAt: number;
+  lastPingSentAt: number | null;
 }
+
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
+export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 
 export interface WsHandlerOptions {
   serverInstanceId?: string;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
 }
 
 export interface WsHandlerHandle {
@@ -36,6 +42,11 @@ export function attachWebSocketHandler(
 ): WsHandlerHandle {
   const clients = new Map<string, ClientContext>();
   const serverInstanceId = options?.serverInstanceId ?? crypto.randomUUID();
+  const heartbeatIntervalMs = Math.max(250, options?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+  const heartbeatTimeoutMs = Math.max(
+    heartbeatIntervalMs,
+    options?.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS
+  );
   let isShuttingDown = false;
 
   const normalizeServerSoundFont = (
@@ -142,28 +153,90 @@ export function attachWebSocketHandler(
     }
   };
 
+  const broadcastMemberLeaveResult = (
+    code: string,
+    memberId: string,
+    result: {
+      member?: { id: string };
+      newHost?: { id: string };
+      soundfontState?: import('@muse-sync/shared').RoomSoundFontState;
+      systemMessage?: import('@muse-sync/shared').ChatMessage;
+    },
+    scoreState?: import('@muse-sync/shared').RoomScoreState | null
+  ): void => {
+    if (!result.member) return;
+    broadcastToRoom(code, {
+      type: 'member:left',
+      memberId,
+      newHostId: result.newHost?.id,
+    });
+    const resolvedScoreState = scoreState !== undefined ? scoreState : roomManager.getScoreState(code);
+    if (resolvedScoreState) {
+      broadcastToRoom(code, {
+        type: 'score:tracks_updated',
+        trackAssignments: resolvedScoreState.trackAssignments,
+      });
+      broadcastToRoom(code, {
+        type: 'score:playback_updated',
+        playback: resolvedScoreState.playback,
+      });
+    }
+    if (result.soundfontState) {
+      broadcastToRoom(code, { type: 'soundfont:state', soundfont: result.soundfontState });
+    }
+    if (result.systemMessage) {
+      broadcastToRoom(code, { type: 'chat:message', message: result.systemMessage });
+    }
+  };
+
+  roomManager.setOnMemberGraceExpired((event) => {
+    if (isShuttingDown) return;
+    broadcastMemberLeaveResult(
+      event.code,
+      event.memberId,
+      {
+        member: event.member,
+        newHost: event.newHost,
+        soundfontState: event.soundfontState,
+        systemMessage: event.systemMessage,
+      },
+      event.scoreState
+    );
+  });
+
   const leaveCurrentRoom = (ctx: ClientContext): void => {
     if (!ctx.roomCode) return;
     const code = ctx.roomCode;
     ctx.roomCode = null;
     const result = roomManager.leaveRoom(code, ctx.id);
-    if (result.member) {
-      broadcastToRoom(code, {
-        type: 'member:left',
-        memberId: ctx.id,
-        newHostId: result.newHost?.id,
-      });
-      const scoreState = roomManager.getScoreState(code);
-      if (scoreState) {
-        broadcastToRoom(code, { type: 'score:tracks_updated', trackAssignments: scoreState.trackAssignments });
-        broadcastToRoom(code, { type: 'score:playback_updated', playback: scoreState.playback });
+    broadcastMemberLeaveResult(code, ctx.id, result);
+  };
+
+  const handleUnexpectedDisconnect = (ctx: ClientContext): void => {
+    if (!ctx.roomCode) return;
+    const code = ctx.roomCode;
+    ctx.roomCode = null;
+
+    // Immediately silence any sustained notes from this member so nothing drones during grace period
+    broadcastToRoom(code, { type: 'midi:all_notes_off', senderId: ctx.id }, ctx.id);
+
+    const graceRes = roomManager.markMemberDisconnected(code, ctx.id);
+    if (graceRes.mode === 'grace') {
+      broadcastToRoom(code, { type: 'member:updated', member: graceRes.member }, ctx.id);
+      if (graceRes.playback) {
+        broadcastToRoom(code, { type: 'score:playback_updated', playback: graceRes.playback });
       }
-      if (result.soundfontState) {
-        broadcastToRoom(code, { type: 'soundfont:state', soundfont: result.soundfontState });
-      }
-      if (result.systemMessage) {
-        broadcastToRoom(code, { type: 'chat:message', message: result.systemMessage });
-      }
+    } else if (graceRes.mode === 'left') {
+      broadcastMemberLeaveResult(code, ctx.id, graceRes.leaveResult);
+    }
+  };
+
+  const cleanupClientConnection = (ctx: ClientContext): void => {
+    if (clients.get(ctx.id) === ctx) {
+      clients.delete(ctx.id);
+    }
+    if (!isShuttingDown) {
+      handleUnexpectedDisconnect(ctx);
     }
   };
 
@@ -177,27 +250,39 @@ export function attachWebSocketHandler(
       return;
     }
 
+    const nowOnConnect = Date.now();
     const ctx: ClientContext = {
       id: crypto.randomUUID(),
       ws,
       roomCode: null,
       lastChatAt: 0,
       lastPingRtt: 0,
-      isAlive: true,
+      lastActivityAt: nowOnConnect,
+      lastPingSentAt: null,
     };
     clients.set(ctx.id, ctx);
 
     send(ws, {
       type: 'server:hello',
       serverInstanceId,
-      serverTime: Date.now(),
+      serverTime: nowOnConnect,
     });
 
     ws.on('pong', () => {
-      ctx.isAlive = true;
+      const now = Date.now();
+      ctx.lastActivityAt = now;
+      if (ctx.lastPingSentAt !== null) {
+        const rtt = Math.max(1, now - ctx.lastPingSentAt);
+        ctx.lastPingSentAt = null;
+        ctx.lastPingRtt = rtt;
+        if (ctx.roomCode) {
+          roomManager.updatePing(ctx.roomCode, ctx.id, Math.round(rtt / 2));
+        }
+      }
     });
 
     ws.on('message', (raw) => {
+      ctx.lastActivityAt = Date.now();
       let msg: ClientMessage;
       try {
         msg = JSON.parse(raw.toString()) as ClientMessage;
@@ -210,9 +295,6 @@ export function attachWebSocketHandler(
         case 'sync:ping': {
           const now = Date.now();
           send(ws, { type: 'sync:pong', clientTime: msg.clientTime, serverTime: now });
-          if (typeof msg.clientTime === 'number' && ctx.roomCode) {
-            // Client also reports RTT on subsequent pings if needed; approximate one-way via pong echo
-          }
           break;
         }
 
@@ -229,6 +311,7 @@ export function attachWebSocketHandler(
             code: msg.code,
             nickname: msg.nickname,
             password: msg.password,
+            resumeToken: msg.resumeToken,
             instrument: msg.instrument,
             sustainRelease: msg.sustainRelease,
             soundfontId: joinSoundFont.soundfontId,
@@ -240,10 +323,23 @@ export function attachWebSocketHandler(
             send(ws, { type: 'room:error', code: res.code, message: res.message });
             return;
           }
+          if (res.memberId !== ctx.id) {
+            if (clients.get(ctx.id) === ctx) {
+              clients.delete(ctx.id);
+            }
+            ctx.id = res.memberId;
+            clients.set(ctx.id, ctx);
+          }
           ctx.roomCode = res.state.code;
           send(ws, { type: 'room:state', state: res.state });
-          broadcastToRoom(res.state.code, { type: 'member:joined', member: res.member }, ctx.id);
-          broadcastToRoom(res.state.code, { type: 'chat:message', message: res.systemMessage }, ctx.id);
+          if (res.resumed) {
+            broadcastToRoom(res.state.code, { type: 'member:updated', member: res.member }, ctx.id);
+          } else {
+            broadcastToRoom(res.state.code, { type: 'member:joined', member: res.member }, ctx.id);
+            if (res.systemMessage) {
+              broadcastToRoom(res.state.code, { type: 'chat:message', message: res.systemMessage }, ctx.id);
+            }
+          }
           break;
         }
 
@@ -697,54 +793,52 @@ export function attachWebSocketHandler(
     });
 
     ws.on('close', () => {
-      if (!isShuttingDown) {
-        leaveCurrentRoom(ctx);
-      }
-      clients.delete(ctx.id);
+      cleanupClientConnection(ctx);
     });
 
     ws.on('error', () => {
-      if (!isShuttingDown) {
-        leaveCurrentRoom(ctx);
-      }
-      clients.delete(ctx.id);
+      cleanupClientConnection(ctx);
     });
   });
 
-  // WebSocket protocol-level heartbeat & RTT latency measurement
-  const pingSentAt = new Map<string, number>();
+  // WebSocket protocol-level heartbeat & RTT latency measurement.
+  // Tolerates background tab throttling / brief stalls up to heartbeatTimeoutMs (default 30s)
+  // before terminating the socket and placing the member into the 3-minute seat grace period.
   const heartbeatInterval = setInterval(() => {
+    const now = Date.now();
     const roomsToBroadcast = new Set<string>();
 
-    for (const [id, ctx] of clients.entries()) {
-      if (!ctx.isAlive) {
-        ctx.ws.terminate();
-        leaveCurrentRoom(ctx);
-        clients.delete(id);
+    for (const [id, ctx] of Array.from(clients.entries())) {
+      if (now - ctx.lastActivityAt >= heartbeatTimeoutMs) {
+        if (clients.get(id) === ctx) {
+          clients.delete(id);
+        }
+        handleUnexpectedDisconnect(ctx);
+        try {
+          ctx.ws.terminate();
+        } catch {
+          // ignore
+        }
         continue;
       }
-      ctx.isAlive = false;
-      pingSentAt.set(id, Date.now());
-      ctx.ws.once('pong', () => {
-        const sent = pingSentAt.get(id);
-        if (sent !== undefined) {
-          const rtt = Math.max(1, Date.now() - sent);
-          ctx.lastPingRtt = rtt;
-          if (ctx.roomCode) {
-            roomManager.updatePing(ctx.roomCode, id, Math.round(rtt / 2));
-          }
+
+      if (ctx.ws.readyState === ctx.ws.OPEN) {
+        ctx.lastPingSentAt = now;
+        try {
+          ctx.ws.ping();
+        } catch {
+          // ignore
         }
-      });
-      ctx.ws.ping();
-      if (ctx.roomCode) {
-        roomsToBroadcast.add(ctx.roomCode);
+        if (ctx.roomCode) {
+          roomsToBroadcast.add(ctx.roomCode);
+        }
       }
     }
 
     for (const code of roomsToBroadcast) {
       broadcastToRoom(code, { type: 'member:pings', pings: roomManager.getRoomPings(code) });
     }
-  }, 5_000);
+  }, heartbeatIntervalMs);
   heartbeatInterval.unref();
 
   const shutdown = (
@@ -754,6 +848,7 @@ export function attachWebSocketHandler(
     if (isShuttingDown) return;
     isShuttingDown = true;
     clearInterval(heartbeatInterval);
+    roomManager.setOnMemberGraceExpired(undefined);
 
     const closeReason = reason === 'restarting' ? 'Server restarting' : 'Server shutting down';
     for (const ctx of clients.values()) {
@@ -773,6 +868,7 @@ export function attachWebSocketHandler(
   return {
     stop: () => {
       clearInterval(heartbeatInterval);
+      roomManager.setOnMemberGraceExpired(undefined);
     },
     shutdown,
     broadcastToRoom,

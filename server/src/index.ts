@@ -24,6 +24,8 @@ const PORT = Number(process.env.SERVER_PORT || process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS || 100);
 const DEFAULT_MAX_PLAYERS = Number(process.env.DEFAULT_MAX_PLAYERS || 8);
+const DISCONNECT_GRACE_MS = Number(process.env.DISCONNECT_GRACE_MS || 180_000);
+const WS_HEARTBEAT_TIMEOUT_MS = Number(process.env.WS_HEARTBEAT_TIMEOUT_MS || 30_000);
 const SERVER_INSTANCE_ID = crypto.randomUUID();
 
 const soundfontsDir = path.resolve(__dirname, '../public/soundfonts');
@@ -45,6 +47,7 @@ let broadcastRef: ((code: string, msg: ServerMessage) => void) | null = null;
 const roomManager = new RoomManager({
   maxRooms: MAX_ROOMS,
   defaultMaxPlayers: DEFAULT_MAX_PLAYERS,
+  disconnectGraceMs: Number.isFinite(DISCONNECT_GRACE_MS) ? DISCONNECT_GRACE_MS : 180_000,
   onReadyCheckExpired: (code, readyCheck, sysMsg) => {
     broadcastRef?.(code, { type: 'ensemble:ready_check', readyCheck });
     broadcastRef?.(code, { type: 'chat:message', message: sysMsg });
@@ -375,6 +378,7 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 
 const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager, {
   serverInstanceId: SERVER_INSTANCE_ID,
+  heartbeatTimeoutMs: Number.isFinite(WS_HEARTBEAT_TIMEOUT_MS) ? WS_HEARTBEAT_TIMEOUT_MS : 30_000,
 });
 broadcastRef = (code, msg) => {
   wsHandle.broadcastToRoom(code, msg);

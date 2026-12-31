@@ -255,6 +255,19 @@ export class MuseAudioEngine {
     return this.ctx?.state === 'running';
   }
 
+  async resumeIfSuspended(): Promise<boolean> {
+    if (!this.ctx) return false;
+    const state = this.ctx.state as AudioContextState | 'interrupted';
+    if (state === 'suspended' || state === 'interrupted') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    return this.ctx.state === 'running';
+  }
+
   getReverbLevel(): number {
     return this.reverbLevel;
   }

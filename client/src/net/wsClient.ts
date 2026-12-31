@@ -28,8 +28,82 @@ type ConnectionStateHandler = (state: WsConnectionState) => void;
 
 const PING_INTERVAL_MS = 5_000;
 const MAX_MISSED_PINGS = 3;
+const WAKE_PROBE_TIMEOUT_MS = 5_000;
+const WAKE_PROBE_MIN_GAP_MS = 800;
 const INITIAL_RETRY_DELAY_MS = 1_500;
 const MAX_RETRY_DELAY_MS = 5_000;
+
+/**
+ * Runs a periodic callback using a lightweight inline Web Worker when available.
+ * Web Worker timers are far less aggressively throttled than main-thread setInterval
+ * when the browser tab is in the background. Falls back cleanly to window.setInterval
+ * if Workers or Blob URLs are unavailable (e.g. strict CSP or test environments).
+ */
+function startHeartbeatInterval(onTick: () => void, intervalMs: number): () => void {
+  if (
+    typeof Worker !== 'undefined' &&
+    typeof Blob !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    let workerUrl: string | null = null;
+    try {
+      const source = `
+        let timer = null;
+        self.onmessage = (e) => {
+          const msg = e.data;
+          if (!msg) return;
+          if (msg.type === 'start') {
+            if (timer !== null) clearInterval(timer);
+            timer = setInterval(() => self.postMessage('tick'), msg.intervalMs);
+          } else if (msg.type === 'stop') {
+            if (timer !== null) {
+              clearInterval(timer);
+              timer = null;
+            }
+          }
+        };
+      `;
+      const blob = new Blob([source], { type: 'application/javascript' });
+      workerUrl = URL.createObjectURL(blob);
+      const worker = new Worker(workerUrl);
+      let stopped = false;
+
+      worker.onmessage = () => {
+        if (!stopped) onTick();
+      };
+      worker.onerror = () => {
+        // Ignore worker runtime errors; visibility wake probe still protects connectivity
+      };
+      worker.postMessage({ type: 'start', intervalMs });
+
+      return () => {
+        stopped = true;
+        try {
+          worker.postMessage({ type: 'stop' });
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        if (workerUrl) {
+          URL.revokeObjectURL(workerUrl);
+          workerUrl = null;
+        }
+      };
+    } catch {
+      if (workerUrl) {
+        try {
+          URL.revokeObjectURL(workerUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const timer = setInterval(onTick, intervalMs);
+  return () => clearInterval(timer);
+}
 
 export class MuseWsClient {
   private ws: WebSocket | null = null;
@@ -46,11 +120,13 @@ export class MuseWsClient {
   };
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private stopHeartbeatLoop: (() => void) | null = null;
+  private wakeProbeTimer: ReturnType<typeof setTimeout> | null = null;
   private forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private shouldReconnect = false;
   private clockOffsetMs = 0; // estimated (serverTime - clientTime)
   private lastPingMs = 0;
+  private lastWakeProbeAt = 0;
 
   private missedPings = 0;
   private awaitingPong = false;
@@ -156,6 +232,7 @@ export class MuseWsClient {
 
     this.clearReconnectTimer();
     this.clearForceCloseTimer();
+    this.clearWakeProbeTimer();
     this.missedPings = 0;
     this.awaitingPong = false;
     this.closingDueToTimeout = false;
@@ -199,6 +276,7 @@ export class MuseWsClient {
       if (this.ws !== ws) return;
       this.missedPings = 0;
       this.awaitingPong = false;
+      this.clearWakeProbeTimer();
 
       let msg: ServerMessage;
       try {
@@ -270,6 +348,7 @@ export class MuseWsClient {
   private handleSocketClosed(closeCode?: number): void {
     this.stopPingLoop();
     this.clearForceCloseTimer();
+    this.clearWakeProbeTimer();
     this.ws = null;
     this.missedPings = 0;
     this.awaitingPong = false;
@@ -351,29 +430,41 @@ export class MuseWsClient {
     }, delayMs);
   }
 
+  private triggerHeartbeatTimeoutClose(): void {
+    if (!this.ws) return;
+    this.closingDueToTimeout = true;
+    const staleWs = this.ws;
+    try {
+      staleWs.close(4000, 'Heartbeat timeout');
+    } catch {
+      // ignore
+    }
+    this.clearForceCloseTimer();
+    this.forceCloseTimer = setTimeout(() => {
+      if (this.ws === staleWs) {
+        this.handleSocketClosed(4000);
+      }
+    }, 1_000);
+  }
+
   private startPingLoop(): void {
     this.stopPingLoop();
-    this.pingTimer = setInterval(() => {
+    this.stopHeartbeatLoop = startHeartbeatInterval(() => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
       if (this.awaitingPong) {
-        this.missedPings += 1;
-        if (this.missedPings >= MAX_MISSED_PINGS) {
-          this.closingDueToTimeout = true;
-          const staleWs = this.ws;
-          try {
-            staleWs.close(4000, 'Heartbeat timeout');
-          } catch {
-            // ignore
+        if (!isHidden) {
+          this.missedPings += 1;
+          if (this.missedPings >= MAX_MISSED_PINGS) {
+            this.triggerHeartbeatTimeoutClose();
+            return;
           }
-          this.clearForceCloseTimer();
-          this.forceCloseTimer = setTimeout(() => {
-            if (this.ws === staleWs) {
-              this.handleSocketClosed(4000);
-            }
-          }, 1_000);
-          return;
         }
+        // When hidden, do not self-terminate due to background timer throttling/freezing;
+        // still emit sync:ping so any active Worker tick keeps server lastActivityAt fresh,
+        // and verify health immediately upon returning to foreground via handleWakeProbe.
       }
 
       this.awaitingPong = true;
@@ -382,9 +473,16 @@ export class MuseWsClient {
   }
 
   private stopPingLoop(): void {
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
+    if (this.stopHeartbeatLoop) {
+      this.stopHeartbeatLoop();
+      this.stopHeartbeatLoop = null;
+    }
+  }
+
+  private clearWakeProbeTimer(): void {
+    if (this.wakeProbeTimer) {
+      clearTimeout(this.wakeProbeTimer);
+      this.wakeProbeTimer = null;
     }
   }
 
@@ -411,6 +509,7 @@ export class MuseWsClient {
       this.ws = null;
       this.stopPingLoop();
       this.clearForceCloseTimer();
+      this.clearWakeProbeTimer();
       try {
         activeWs.close();
       } catch {
@@ -434,15 +533,47 @@ export class MuseWsClient {
     }
   };
 
-  private readonly handleVisibilityChange = (): void => {
-    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+  private readonly handleWakeProbe = (): void => {
     if (!this.shouldReconnect) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    const now = Date.now();
+    if (now - this.lastWakeProbeAt < WAKE_PROBE_MIN_GAP_MS) return;
+    this.lastWakeProbeAt = now;
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.send({ type: 'sync:ping', clientTime: Date.now() });
-    } else if (!this.ws && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const activeWs = this.ws;
+      this.missedPings = 0;
+      this.awaitingPong = true;
+      this.send({ type: 'sync:ping', clientTime: now });
+
+      // Detect half-open / silently dropped TCP sockets immediately after tab unfreezes
+      this.clearWakeProbeTimer();
+      this.wakeProbeTimer = setTimeout(() => {
+        this.wakeProbeTimer = null;
+        if (this.ws === activeWs && this.awaitingPong) {
+          this.triggerHeartbeatTimeoutClose();
+        }
+      }, WAKE_PROBE_TIMEOUT_MS);
+    } else if (
+      (!this.ws || this.ws.readyState === WebSocket.CLOSED) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
       this.reconnectNow();
     }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    this.handleWakeProbe();
+  };
+
+  private readonly handleWindowFocus = (): void => {
+    this.handleWakeProbe();
+  };
+
+  private readonly handlePageResume = (): void => {
+    this.handleWakeProbe();
   };
 
   private attachBrowserListeners(): void {
@@ -450,8 +581,10 @@ export class MuseWsClient {
     this.listenersAttached = true;
     window.addEventListener('offline', this.handleBrowserOffline);
     window.addEventListener('online', this.handleBrowserOnline);
+    window.addEventListener('focus', this.handleWindowFocus);
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      document.addEventListener('resume', this.handlePageResume);
     }
   }
 
@@ -460,8 +593,10 @@ export class MuseWsClient {
     this.listenersAttached = false;
     window.removeEventListener('offline', this.handleBrowserOffline);
     window.removeEventListener('online', this.handleBrowserOnline);
+    window.removeEventListener('focus', this.handleWindowFocus);
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      document.removeEventListener('resume', this.handlePageResume);
     }
   }
 
@@ -476,6 +611,7 @@ export class MuseWsClient {
     this.detachBrowserListeners();
     this.clearReconnectTimer();
     this.clearForceCloseTimer();
+    this.clearWakeProbeTimer();
     this.stopPingLoop();
     this.pendingShutdown = null;
     this.closingDueToTimeout = false;

@@ -4,7 +4,7 @@ import {
   type MemberState,
   type ReadyCheckState,
 } from '@muse-sync/shared';
-import { Check, Sparkles, X } from 'lucide-react';
+import { Check, Loader2, Sparkles, X } from 'lucide-react';
 
 export interface ActiveNoteVisual {
   id: string;
@@ -146,24 +146,31 @@ export function StageVisualizer(props: StageVisualizerProps) {
             const inst = getInstrument(member.instrument);
             const readyStatus = readyCheck?.responses[member.id];
             const isSelf = member.id === selfId;
+            const isReconnecting = member.connectionStatus === 'reconnecting';
 
             return (
               <div
                 key={member.id}
-                className="relative flex w-36 flex-col items-center rounded-lg border border-eorzea-border/70 bg-eorzea-surface/75 px-3 py-3 text-center backdrop-blur-sm transition-transform duration-150"
+                className={`relative flex w-36 flex-col items-center rounded-lg border px-3 py-3 text-center backdrop-blur-sm transition-all duration-150 ${
+                  isReconnecting
+                    ? 'border-amber-500/45 bg-eorzea-surface/55 opacity-65'
+                    : 'border-eorzea-border/70 bg-eorzea-surface/75'
+                }`}
                 style={{
-                  borderColor: level > 0.06 ? member.color : undefined,
+                  borderColor: !isReconnecting && level > 0.06 ? member.color : undefined,
                   boxShadow:
-                    level > 0.06 ? `0 0 ${Math.round(level * 24)}px ${member.color}44` : undefined,
+                    !isReconnecting && level > 0.06
+                      ? `0 0 ${Math.round(level * 24)}px ${member.color}44`
+                      : undefined,
                 }}
               >
                 {/* Avatar circle with acoustic pulse ring */}
                 <div
                   className="relative flex h-12 w-12 items-center justify-center rounded-full border-2 text-sm font-bold text-eorzea-bg transition-transform duration-100"
                   style={{
-                    borderColor: member.color,
+                    borderColor: isReconnecting ? '#F59E0B' : member.color,
                     backgroundColor: `${member.color}DD`,
-                    transform: `scale(${1 + level * 0.14})`,
+                    transform: `scale(${1 + (isReconnecting ? 0 : level) * 0.14})`,
                   }}
                 >
                   {member.nickname.slice(0, 2)}
@@ -187,6 +194,13 @@ export function StageVisualizer(props: StageVisualizerProps) {
                   {isSelf ? ' (你)' : ''}
                 </p>
                 <p className="w-full truncate text-[11px] text-eorzea-goldBright">{inst.nameZh}</p>
+
+                {isReconnecting && (
+                  <span className="mt-1 inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                    暫離／重連中
+                  </span>
+                )}
 
                 {/* Live level bar */}
                 <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-eorzea-bg">
