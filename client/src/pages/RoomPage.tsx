@@ -29,6 +29,7 @@ import {
   Copy,
   FileAudio,
   FileMusic,
+  Keyboard,
   Loader2,
   Lock,
   LogOut,
@@ -59,12 +60,21 @@ import { ChatPanel } from '../components/ChatPanel.js';
 import { ConnectionBanner } from '../components/ConnectionBanner.js';
 import { InputControls } from '../components/InputControls.js';
 import { InstrumentPicker } from '../components/InstrumentPicker.js';
+import { KeybindingModal } from '../components/KeybindingModal.js';
 import { MemberMixer } from '../components/MemberMixer.js';
 import { SoundFontModal } from '../components/SoundFontModal.js';
 import { StageVisualizer, type ActiveNoteVisual } from '../components/StageVisualizer.js';
 import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
 import { ScoreWorkspace } from '../components/score/ScoreWorkspace.js';
-import { mapKeyToMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
+import {
+  cloneKeybindingConfig,
+  findActionForKeyCode,
+  loadKeybindingConfig,
+  mapKeyToMidiNote,
+  saveKeybindingConfig,
+  type KeybindingConfig,
+  type KeyboardLayoutMode,
+} from '../input/keyboardMap.js';
 import { WebMidiManager, type MidiDeviceInfo } from '../input/midiManager.js';
 import {
   MuseWsClient,
@@ -167,7 +177,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const [sustainRelease, setSustainRelease] = useState<SustainReleasePreset>(() =>
     normalizeSustainReleasePreset(prefs.sustainRelease)
   );
-  const [keyboardLayout, setKeyboardLayout] = useState<KeyboardLayoutMode>(prefs.keyboardLayout ?? 'piano');
+  const [keybindings, setKeybindings] = useState<KeybindingConfig>(() =>
+    loadKeybindingConfig(prefs.keyboardLayout)
+  );
+  const keyboardLayout = keybindings.layout;
   const [baseOctave, setBaseOctave] = useState<number>(prefs.baseOctave ?? 3);
   const [transpose, setTranspose] = useState<number>(0);
   const [sustainActive, setSustainActive] = useState<boolean>(false);
@@ -208,6 +221,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const [full88, setFull88] = useState(false);
   const [keyboardScrollLeft, setKeyboardScrollLeft] = useState(0);
   const [sfModalOpen, setSfModalOpen] = useState(false);
+  const [keybindingModalOpen, setKeybindingModalOpen] = useState(false);
 
   // Room score & follow-along state
   const [scoreState, setScoreState] = useState<RoomScoreState>(() => ({
@@ -231,7 +245,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const ffxivRangeRef = useRef(ffxivRangeMode);
   const sustainReleaseRef = useRef(sustainRelease);
   const velocityRef = useRef(velocityConfig);
-  const keyboardLayoutRef = useRef(keyboardLayout);
+  const keybindingsRef = useRef(keybindings);
+  const keybindingModalOpenRef = useRef(keybindingModalOpen);
+  const metronomeRef = useRef(metronome);
+  const centerTabRef = useRef(centerTab);
   const baseOctaveRef = useRef(baseOctave);
   const transposeRef = useRef(transpose);
   const rightTabRef = useRef(rightTab);
@@ -268,7 +285,10 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   ffxivRangeRef.current = ffxivRangeMode;
   sustainReleaseRef.current = sustainRelease;
   velocityRef.current = velocityConfig;
-  keyboardLayoutRef.current = keyboardLayout;
+  keybindingsRef.current = keybindings;
+  keybindingModalOpenRef.current = keybindingModalOpen;
+  metronomeRef.current = metronome;
+  centerTabRef.current = centerTab;
   baseOctaveRef.current = baseOctave;
   transposeRef.current = transpose;
   rightTabRef.current = rightTab;
@@ -285,6 +305,11 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       setUnreadChatCount(0);
     }
   }, [rightTab]);
+
+  // Persist keybindings
+  useEffect(() => {
+    saveKeybindingConfig(keybindings);
+  }, [keybindings]);
 
   // Persist user prefs
   useEffect(() => {
@@ -998,6 +1023,16 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     midiRef.current?.setChannelFilter(midiChannelFilter);
   }, [midiChannelFilter]);
 
+  // Release held keys when opening KeybindingModal so no notes stick during configuration
+  useEffect(() => {
+    if (!keybindingModalOpen) return;
+    for (const note of heldKeyToNoteRef.current.values()) {
+      triggerLocalNoteOff(note);
+    }
+    heldKeyToNoteRef.current.clear();
+    triggerLocalCC(64, 0);
+  }, [keybindingModalOpen, triggerLocalCC, triggerLocalNoteOff]);
+
   // Computer keyboard input listener
   useEffect(() => {
     const isTypingTarget = (target: EventTarget | null): boolean => {
@@ -1007,25 +1042,57 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (keybindingModalOpenRef.current) return;
       if (e.repeat || e.metaKey || e.ctrlKey || isTypingTarget(e.target)) return;
 
-      if (e.code === 'Space' && keyboardLayoutRef.current !== 'off') {
+      const kb = keybindingsRef.current;
+      const keyboardActive = kb.layout !== 'off';
+      const action = findActionForKeyCode(e.code, kb, keyboardActive);
+
+      if (action) {
         e.preventDefault();
-        triggerLocalCC(64, 127);
-        return;
-      }
-      if (e.code === 'BracketLeft' && keyboardLayoutRef.current !== 'off') {
-        setBaseOctave((o) => Math.max(1, o - 1));
-        return;
-      }
-      if (e.code === 'BracketRight' && keyboardLayoutRef.current !== 'off') {
-        setBaseOctave((o) => Math.min(6, o + 1));
+        switch (action) {
+          case 'sustain':
+            triggerLocalCC(64, 127);
+            break;
+          case 'octaveDown':
+            setBaseOctave((o) => Math.max(1, o - 1));
+            break;
+          case 'octaveUp':
+            setBaseOctave((o) => Math.min(6, o + 1));
+            break;
+          case 'transposeDown':
+            setTranspose((t) => Math.max(-12, t - 1));
+            break;
+          case 'transposeUp':
+            setTranspose((t) => Math.min(12, t + 1));
+            break;
+          case 'panic':
+            audioEngine.allNotesOff();
+            wsRef.current?.send({ type: 'midi:all_notes_off' });
+            activeNotesByMemberRef.current.clear();
+            rebuildActiveNotesVisual();
+            setSustainActive(false);
+            break;
+          case 'toggleMetronome':
+            void unlockAudio();
+            wsRef.current?.send({
+              type: 'metronome:update',
+              enabled: !metronomeRef.current.enabled,
+            });
+            break;
+          case 'toggleFocusMode':
+            if (centerTabRef.current === 'score') {
+              setFocusMode((f) => !f);
+            }
+            break;
+        }
         return;
       }
 
       const midiNote = mapKeyToMidiNote(
         e.code,
-        keyboardLayoutRef.current,
+        kb,
         baseOctaveRef.current,
         transposeRef.current,
         { shiftKey: e.shiftKey, altKey: e.altKey }
@@ -1039,7 +1106,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && keyboardLayoutRef.current !== 'off') {
+      if (keybindingModalOpenRef.current) return;
+      const kb = keybindingsRef.current;
+      if (kb.layout !== 'off' && kb.actions.sustain === e.code) {
         triggerLocalCC(64, 0);
         return;
       }
@@ -1066,7 +1135,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [triggerLocalCC, triggerLocalNoteOff, triggerLocalNoteOn]);
+  }, [rebuildActiveNotesVisual, triggerLocalCC, triggerLocalNoteOff, triggerLocalNoteOn, unlockAudio]);
 
   // Synchronized Shared Metronome scheduler
   useEffect(() => {
@@ -1196,6 +1265,14 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     },
     []
   );
+
+  const handleChangeKeyboardLayout = useCallback((mode: KeyboardLayoutMode) => {
+    setKeybindings((prev) => {
+      const next = cloneKeybindingConfig(prev);
+      next.layout = mode;
+      return next;
+    });
+  }, []);
 
   const handlePanic = () => {
     audioEngine.allNotesOff();
@@ -1572,6 +1649,17 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             ) : null}
           </div>
 
+          {/* Keybinding Settings Trigger */}
+          <button
+            type="button"
+            onClick={() => setKeybindingModalOpen(true)}
+            title="自訂電腦鍵盤音符鍵位、功能快捷鍵與匯出／匯入設定"
+            className="flex items-center gap-1.5 rounded border border-eorzea-border bg-eorzea-bg/60 px-2.5 py-1 text-eorzea-ivory transition-colors duration-150 hover:border-eorzea-gold hover:text-eorzea-goldBright"
+          >
+            <Keyboard className="h-3.5 w-3.5 shrink-0 text-eorzea-gold" />
+            <span className="hidden text-[11px] font-medium md:inline">按鍵設定</span>
+          </button>
+
           {/* Local Ensemble Recording */}
           <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-1.5 py-0.5">
             <select
@@ -1755,7 +1843,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             lastMidiVelocity={lastMidiVelocity}
             velocityConfig={velocityConfig}
             ffxivRangeMode={ffxivRangeMode}
-            keyboardLayout={keyboardLayout}
+            keybindings={keybindings}
             baseOctave={baseOctave}
             transpose={transpose}
             sustainRelease={sustainRelease}
@@ -1765,7 +1853,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             onChangeVelocity={(patch) => setVelocityConfig((prev) => ({ ...prev, ...patch }))}
             onToggleFfxivRange={setFfxivRangeMode}
             onChangeSustainRelease={handleChangeSustainRelease}
-            onChangeKeyboardLayout={setKeyboardLayout}
+            onChangeKeyboardLayout={handleChangeKeyboardLayout}
+            onOpenKeybindingModal={() => setKeybindingModalOpen(true)}
             onChangeOctave={setBaseOctave}
             onChangeTranspose={setTranspose}
             onPanic={handlePanic}
@@ -1847,7 +1936,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               full88={full88}
               focusMode={focusMode}
               ffxivRangeMode={ffxivRangeMode}
-              keyboardLayout={keyboardLayout}
+              keybindings={keybindings}
               baseOctave={baseOctave}
               transpose={transpose}
               activeNotes={activeNotes}
@@ -1960,12 +2049,24 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         onScrollHorizontal={focusMode && centerTab === 'score' ? setKeyboardScrollLeft : undefined}
         ffxivRangeMode={ffxivRangeMode}
         velocityConfig={velocityConfig}
-        keyboardLayout={keyboardLayout}
+        keybindings={keybindings}
         baseOctave={baseOctave}
         transpose={transpose}
         disabled={isListener}
         onNoteOn={triggerLocalNoteOn}
         onNoteOff={triggerLocalNoteOff}
+      />
+
+      {/* Keybinding Settings & Export/Import Modal */}
+      <KeybindingModal
+        open={keybindingModalOpen}
+        onClose={() => setKeybindingModalOpen(false)}
+        config={keybindings}
+        onChangeConfig={setKeybindings}
+        baseOctave={baseOctave}
+        transpose={transpose}
+        currentInstrument={instrument}
+        onAudioUnlocked={() => setAudioUnlocked(true)}
       />
 
       {/* High-Quality SoundFont Manager Modal */}

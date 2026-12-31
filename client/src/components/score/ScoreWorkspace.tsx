@@ -30,7 +30,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { KeyboardLayoutMode } from '../../input/keyboardMap.js';
+import type { KeybindingConfig } from '../../input/keyboardMap.js';
 import { AccompanimentPlayer } from '../../score/accompanimentPlayer.js';
 import {
   FollowEngine,
@@ -53,7 +53,7 @@ interface ScoreWorkspaceProps {
   full88: boolean;
   focusMode: boolean;
   ffxivRangeMode: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   activeNotes: Map<number, string[]>;
@@ -93,7 +93,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     full88,
     focusMode,
     ffxivRangeMode,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     activeNotes,
@@ -952,7 +952,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 ffxivRangeMode={ffxivRangeMode}
                 showNoteNames={showNoteNames}
                 showKeyHints={showKeyHints}
-                keyboardLayout={keyboardLayout}
+                keybindings={keybindings}
                 baseOctave={baseOctave}
                 transpose={transpose}
                 activeNotes={activeNotes}
@@ -971,7 +971,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 ffxivRangeMode={ffxivRangeMode}
                 showNoteNames={showNoteNames}
                 showKeyHints={showKeyHints}
-                keyboardLayout={keyboardLayout}
+                keybindings={keybindings}
                 baseOctave={baseOctave}
                 transpose={transpose}
                 paperTheme={paperTheme}
@@ -991,7 +991,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                 jianpuKeyMode={jianpuKeyMode}
                 manualKeyFifths={manualKeyFifths}
                 showKeyHints={showKeyHints}
-                keyboardLayout={keyboardLayout}
+                keybindings={keybindings}
                 baseOctave={baseOctave}
                 transpose={transpose}
                 paperTheme={paperTheme}

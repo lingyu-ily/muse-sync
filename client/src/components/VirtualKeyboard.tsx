@@ -7,7 +7,7 @@ import {
   type VelocityConfig,
 } from '@muse-sync/shared';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { getKeyHintForMidiNote, type KeyboardLayoutMode } from '../input/keyboardMap.js';
+import { getKeyHintForMidiNote, type KeybindingConfig } from '../input/keyboardMap.js';
 import type { KeyGuideInfo } from '../score/followEngine.js';
 import { computeKeyLayout } from '../score/keyboardGeometry.js';
 
@@ -24,7 +24,7 @@ interface VirtualKeyboardProps {
   onScrollHorizontal?: (scrollLeft: number) => void;
   ffxivRangeMode: boolean;
   velocityConfig: VelocityConfig;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   disabled?: boolean;
@@ -43,7 +43,7 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
     onScrollHorizontal,
     ffxivRangeMode,
     velocityConfig,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     disabled,
@@ -181,7 +181,7 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
                 const fb = feedbackNotes?.get(note);
                 const inFfxiv = note >= FFXIV_MIN_NOTE && note <= FFXIV_MAX_NOTE;
                 const outOfLimit = ffxivRangeMode && !inFfxiv;
-                const hint = getKeyHintForMidiNote(note, keyboardLayout, baseOctave, transpose);
+                const hint = getKeyHintForMidiNote(note, keybindings, baseOctave, transpose);
                 const isC = note % 12 === 0;
 
                 const resolvedBg =
@@ -245,7 +245,7 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
               const fb = feedbackNotes?.get(note);
               const inFfxiv = note >= FFXIV_MIN_NOTE && note <= FFXIV_MAX_NOTE;
               const outOfLimit = ffxivRangeMode && !inFfxiv;
-              const hint = getKeyHintForMidiNote(note, keyboardLayout, baseOctave, transpose);
+              const hint = getKeyHintForMidiNote(note, keybindings, baseOctave, transpose);
 
               const resolvedBg =
                 fb === 'wrong'

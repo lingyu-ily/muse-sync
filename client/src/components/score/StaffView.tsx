@@ -17,7 +17,7 @@ import {
   StaveNote,
   Voice,
 } from 'vexflow';
-import { getKeyHintForMidiNote, type KeyboardLayoutMode } from '../../input/keyboardMap.js';
+import { getKeyHintForMidiNote, type KeybindingConfig } from '../../input/keyboardMap.js';
 import {
   fifthsToVexKeySpec,
   midiToVexKey,
@@ -33,7 +33,7 @@ interface StaffViewProps {
   ffxivRangeMode: boolean;
   showNoteNames: boolean;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   paperTheme: 'dark' | 'parchment';
@@ -53,7 +53,7 @@ interface MeasureStaffSvgProps {
   ffxivRangeMode: boolean;
   showNoteNames: boolean;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   paperTheme: 'dark' | 'parchment';
@@ -73,7 +73,7 @@ function buildVexNotes(
   isActiveMeasure: boolean,
   showNoteNames: boolean,
   showKeyHints: boolean,
-  keyboardLayout: KeyboardLayoutMode,
+  keybindings: KeybindingConfig,
   baseOctave: number,
   transpose: number
 ): { notes: StaveNote[]; beams: Beam[] } {
@@ -141,7 +141,7 @@ function buildVexNotes(
       const topNote = ev.notes[ev.notes.length - 1];
       if (topNote) {
         const hint = showKeyHints
-          ? getKeyHintForMidiNote(topNote.targetMidi, keyboardLayout, baseOctave, transpose)
+          ? getKeyHintForMidiNote(topNote.targetMidi, keybindings, baseOctave, transpose)
           : null;
         const text =
           showKeyHints && hint
@@ -198,7 +198,7 @@ function MeasureStaffCard(props: MeasureStaffSvgProps) {
     ffxivRangeMode,
     showNoteNames,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     paperTheme,
@@ -294,7 +294,7 @@ function MeasureStaffCard(props: MeasureStaffSvgProps) {
           isActiveMeasure,
           showNoteNames,
           showKeyHints,
-          keyboardLayout,
+          keybindings,
           baseOctave,
           transpose
         );
@@ -308,7 +308,7 @@ function MeasureStaffCard(props: MeasureStaffSvgProps) {
           isActiveMeasure,
           showNoteNames,
           showKeyHints,
-          keyboardLayout,
+          keybindings,
           baseOctave,
           transpose
         );
@@ -347,7 +347,7 @@ function MeasureStaffCard(props: MeasureStaffSvgProps) {
           isActiveMeasure,
           showNoteNames,
           showKeyHints,
-          keyboardLayout,
+          keybindings,
           baseOctave,
           transpose
         );
@@ -385,7 +385,7 @@ function MeasureStaffCard(props: MeasureStaffSvgProps) {
     playheadMs,
     showNoteNames,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
   ]);
@@ -442,7 +442,7 @@ export function StaffView(props: StaffViewProps) {
     ffxivRangeMode,
     showNoteNames,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     paperTheme,
@@ -524,7 +524,7 @@ export function StaffView(props: StaffViewProps) {
               ffxivRangeMode={ffxivRangeMode}
               showNoteNames={showNoteNames}
               showKeyHints={showKeyHints}
-              keyboardLayout={keyboardLayout}
+              keybindings={keybindings}
               baseOctave={baseOctave}
               transpose={transpose}
               paperTheme={paperTheme}

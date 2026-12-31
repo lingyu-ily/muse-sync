@@ -7,7 +7,7 @@ import {
   type ParsedScore,
   type ScoreMeasure,
 } from '@muse-sync/shared';
-import { getKeyHintForMidiNote, type KeyboardLayoutMode } from '../../input/keyboardMap.js';
+import { getKeyHintForMidiNote, type KeybindingConfig } from '../../input/keyboardMap.js';
 import {
   quantizeMeasure,
   resolveStaffMode,
@@ -22,7 +22,7 @@ interface JianpuViewProps {
   jianpuKeyMode: JianpuKeyMode;
   manualKeyFifths: number | null;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   paperTheme: 'dark' | 'parchment';
@@ -54,7 +54,7 @@ interface JianpuEventTokenProps {
   keyMode: JianpuKeyMode;
   isActive: boolean;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   paperTheme: 'dark' | 'parchment';
@@ -67,7 +67,7 @@ function JianpuEventToken(props: JianpuEventTokenProps) {
     keyMode,
     isActive,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     paperTheme,
@@ -141,7 +141,7 @@ function JianpuEventToken(props: JianpuEventTokenProps) {
   const topNote = chordSorted[0];
   const keyHint =
     showKeyHints && topNote
-      ? getKeyHintForMidiNote(topNote.targetMidi, keyboardLayout, baseOctave, transpose)
+      ? getKeyHintForMidiNote(topNote.targetMidi, keybindings, baseOctave, transpose)
       : null;
 
   return (
@@ -217,7 +217,7 @@ interface JianpuMeasureBoxProps {
   jianpuKeyMode: JianpuKeyMode;
   ffxivRangeMode: boolean;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   paperTheme: 'dark' | 'parchment';
@@ -237,7 +237,7 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
     jianpuKeyMode,
     ffxivRangeMode,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     paperTheme,
@@ -297,7 +297,7 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
               keyMode={jianpuKeyMode}
               isActive={isNow}
               showKeyHints={showKeyHints}
-              keyboardLayout={keyboardLayout}
+              keybindings={keybindings}
               baseOctave={baseOctave}
               transpose={transpose}
               paperTheme={paperTheme}
@@ -324,7 +324,7 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
                 keyMode={jianpuKeyMode}
                 isActive={isNow}
                 showKeyHints={showKeyHints}
-                keyboardLayout={keyboardLayout}
+                keybindings={keybindings}
                 baseOctave={baseOctave}
                 transpose={transpose}
                 paperTheme={paperTheme}
@@ -346,7 +346,7 @@ export function JianpuView(props: JianpuViewProps) {
     jianpuKeyMode,
     manualKeyFifths,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     paperTheme,
@@ -448,7 +448,7 @@ export function JianpuView(props: JianpuViewProps) {
               jianpuKeyMode={jianpuKeyMode}
               ffxivRangeMode={ffxivRangeMode}
               showKeyHints={showKeyHints}
-              keyboardLayout={keyboardLayout}
+              keybindings={keybindings}
               baseOctave={baseOctave}
               transpose={transpose}
               paperTheme={paperTheme}

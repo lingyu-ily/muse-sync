@@ -970,6 +970,77 @@ export class MuseAudioEngine {
     }
   }
 
+  /**
+   * Plays a brief single-note private audition locally (never broadcast to room members).
+   * Used by KeybindingModal so musicians can hear the pitch while configuring or testing keys.
+   */
+  async previewSingleNote(
+    instrumentId: FfxivInstrumentId,
+    midiNote: number,
+    durationMs = 260,
+    velocity = 92
+  ): Promise<void> {
+    const clampedNote = Math.max(0, Math.min(127, Math.round(midiNote)));
+    await this.ensureInitialized();
+
+    const inst = getInstrument(instrumentId);
+    if (this.previewChannel === null) {
+      this.previewChannel = this.allocateMidiChannel();
+    }
+    const ch = this.previewChannel;
+
+    if (this.synth && this.sfInfo.status === 'sf2') {
+      try {
+        const midiCh = this.synth.midiChannels[ch];
+        midiCh?.setDrums(inst.isDrum);
+        if (!inst.isDrum) {
+          this.synth.programChange(ch, inst.gmProgram);
+        }
+        this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
+        this.synth.controllerChange(
+          ch,
+          72 as MIDIController,
+          getSustainReleaseCc72(this.localPreviewSustainRelease)
+        );
+        midiCh?.setSystemParameter('isMuted', false);
+        midiCh?.setSystemParameter('gain', 0.85);
+      } catch {
+        // ignore
+      }
+    } else if (this.fallback) {
+      this.fallback.setChannelVolume('__preview', 0.85);
+      this.fallback.setReleaseMultiplier(
+        '__preview',
+        getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
+      );
+    }
+
+    const expanded = expandInstrumentNotes(instrumentId, clampedNote);
+    if (this.synth && this.sfInfo.status === 'sf2') {
+      for (const n of expanded) {
+        this.synth.noteOn(ch, n, velocity);
+      }
+    } else if (this.fallback) {
+      for (const n of expanded) {
+        this.fallback.noteOn('__preview', instrumentId, n, velocity);
+      }
+    }
+
+    const offTimer = window.setTimeout(() => {
+      if (this.synth && this.sfInfo.status === 'sf2') {
+        for (const n of expanded) {
+          this.synth.noteOff(ch, n);
+        }
+      } else if (this.fallback) {
+        for (const n of expanded) {
+          this.fallback.noteOff('__preview', n);
+        }
+      }
+    }, Math.max(80, durationMs));
+
+    this.previewTimers.push(offTimer);
+  }
+
   // ---------- Channel Allocation & Mixer ----------
 
   private allocateMidiChannel(): number {

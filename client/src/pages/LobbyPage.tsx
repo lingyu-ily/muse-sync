@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { getInstrument, type FfxivInstrumentId, type RoomSummary } from '@muse-sync/shared';
-import { ArrowRight, Lock, Music, Plus, RefreshCw, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { ArrowRight, Keyboard, Lock, Music, Plus, RefreshCw, Users, Wifi, WifiOff, X } from 'lucide-react';
 import { ConnectionBanner } from '../components/ConnectionBanner.js';
+import { KeybindingModal } from '../components/KeybindingModal.js';
+import {
+  loadKeybindingConfig,
+  saveKeybindingConfig,
+  type KeybindingConfig,
+} from '../input/keyboardMap.js';
 import { MuseWsClient, type WsConnectionState } from '../net/wsClient.js';
 
 interface LobbyPageProps {
@@ -27,6 +33,15 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
   // Password prompt for locked/password-protected room from list
   const [pwPromptRoom, setPwPromptRoom] = useState<RoomSummary | null>(null);
   const [pwInput, setPwInput] = useState('');
+
+  // Local keybinding settings accessible directly from the lobby
+  const [keybindings, setKeybindings] = useState<KeybindingConfig>(() => loadKeybindingConfig());
+  const [keybindingModalOpen, setKeybindingModalOpen] = useState(false);
+
+  const handleChangeKeybindings = useCallback((next: KeybindingConfig) => {
+    setKeybindings(next);
+    saveKeybindingConfig(next);
+  }, []);
 
   // Passive server connection monitor (detects disconnects & server restarts in real time)
   const wsRef = useRef<MuseWsClient | null>(null);
@@ -208,12 +223,12 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
       {/* Compact single-line masthead */}
       <header className="border-b border-eorzea-border/70 bg-eorzea-bg/85 backdrop-blur-md">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-md border border-eorzea-gold/60 bg-eorzea-gold/10 text-eorzea-goldBright">
+          <div className="flex shrink-0 items-center gap-2.5 sm:gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-eorzea-gold/60 bg-eorzea-gold/10 text-eorzea-goldBright">
               <Music className="h-5 w-5" />
             </div>
             <div>
-              <span className="font-display text-xl font-bold tracking-wide text-eorzea-goldBright">
+              <span className="whitespace-nowrap font-display text-lg font-bold tracking-wide text-eorzea-goldBright sm:text-xl">
                 Muse-Sync
               </span>
               <span className="ml-2.5 hidden text-sm text-eorzea-muted sm:inline">
@@ -263,6 +278,16 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
               )}
             </span>
 
+            <button
+              type="button"
+              onClick={() => setKeybindingModalOpen(true)}
+              title="設定電腦鍵盤音符鍵位、功能快捷鍵，或匯出／匯入設定"
+              className="flex items-center gap-1.5 rounded border border-eorzea-border bg-eorzea-surface px-3 py-1.5 text-sm font-medium text-eorzea-ivory transition-colors duration-150 hover:border-eorzea-gold hover:text-eorzea-goldBright"
+            >
+              <Keyboard className="h-4 w-4 shrink-0 text-eorzea-gold" />
+              <span className="hidden sm:inline">按鍵設定</span>
+            </button>
+
             <label className="hidden text-sm text-eorzea-muted md:inline" htmlFor="lobby-nickname">
               演奏者暱稱
             </label>
@@ -273,7 +298,7 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
               value={nickname}
               onChange={(e) => onChangeNickname(e.target.value)}
               placeholder="輸入你的暱稱"
-              className="w-40 rounded border border-eorzea-border bg-eorzea-surface px-3 py-1.5 text-sm text-eorzea-ivory placeholder:text-eorzea-muted/70 focus:border-eorzea-gold focus:outline-none sm:w-48"
+              className="w-32 rounded border border-eorzea-border bg-eorzea-surface px-2.5 py-1.5 text-sm text-eorzea-ivory placeholder:text-eorzea-muted/70 focus:border-eorzea-gold focus:outline-none sm:w-48 sm:px-3"
             />
           </div>
         </div>
@@ -587,6 +612,13 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
           </div>
         </div>
       )}
+      <KeybindingModal
+        open={keybindingModalOpen}
+        onClose={() => setKeybindingModalOpen(false)}
+        config={keybindings}
+        onChangeConfig={handleChangeKeybindings}
+      />
+
       {/* Server Restarted / Reconnected Toast */}
       {recoveryToast && (
         <div

@@ -6,7 +6,7 @@ import {
   midiNoteToName,
   type ParsedScore,
 } from '@muse-sync/shared';
-import { getKeyHintForMidiNote, type KeyboardLayoutMode } from '../../input/keyboardMap.js';
+import { getKeyHintForMidiNote, type KeybindingConfig } from '../../input/keyboardMap.js';
 import type { FollowVisualSnapshot } from '../../score/followEngine.js';
 import { computeKeyLayout } from '../../score/keyboardGeometry.js';
 
@@ -18,7 +18,7 @@ interface WaterfallCanvasProps {
   ffxivRangeMode: boolean;
   showNoteNames: boolean;
   showKeyHints: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   activeNotes: Map<number, string[]>;
@@ -40,7 +40,7 @@ export function WaterfallCanvas(props: WaterfallCanvasProps) {
     ffxivRangeMode,
     showNoteNames,
     showKeyHints,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     activeNotes,
@@ -85,13 +85,13 @@ export function WaterfallCanvas(props: WaterfallCanvasProps) {
           color: track.color,
           isMine,
           label: midiNoteToName(target),
-          keyHint: getKeyHintForMidiNote(target, keyboardLayout, baseOctave, transpose),
+          keyHint: getKeyHintForMidiNote(target, keybindings, baseOctave, transpose),
         });
       }
     }
     items.sort((a, b) => a.startMs - b.startMs);
     return items;
-  }, [score, selectedTrackIds, ffxivRangeMode, keyboardLayout, baseOctave, transpose]);
+  }, [score, selectedTrackIds, ffxivRangeMode, keybindings, baseOctave, transpose]);
 
   // Keep latest props in a ref for zero-restart 60fps animation loop
   const stateRef = useRef({

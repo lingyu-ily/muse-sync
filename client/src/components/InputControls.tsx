@@ -5,8 +5,13 @@ import {
   type VelocityConfig,
   type VelocityCurve,
 } from '@muse-sync/shared';
-import { Keyboard, OctagonX, Piano, Sliders } from 'lucide-react';
-import type { KeyboardLayoutMode } from '../input/keyboardMap.js';
+import { Keyboard, OctagonX, Piano, Sliders, SlidersHorizontal } from 'lucide-react';
+import {
+  formatKeyCodeLabel,
+  getEffectiveAccidentalModifiers,
+  type KeybindingConfig,
+  type KeyboardLayoutMode,
+} from '../input/keyboardMap.js';
 import type { MidiDeviceInfo } from '../input/midiManager.js';
 
 interface InputControlsProps {
@@ -18,7 +23,7 @@ interface InputControlsProps {
   lastMidiVelocity: number | null;
   velocityConfig: VelocityConfig;
   ffxivRangeMode: boolean;
-  keyboardLayout: KeyboardLayoutMode;
+  keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
   sustainRelease: SustainReleasePreset;
@@ -29,6 +34,7 @@ interface InputControlsProps {
   onToggleFfxivRange: (enabled: boolean) => void;
   onChangeSustainRelease: (preset: SustainReleasePreset) => void;
   onChangeKeyboardLayout: (mode: KeyboardLayoutMode) => void;
+  onOpenKeybindingModal: () => void;
   onChangeOctave: (oct: number) => void;
   onChangeTranspose: (semi: number) => void;
   onPanic: () => void;
@@ -44,7 +50,7 @@ export function InputControls(props: InputControlsProps) {
     lastMidiVelocity,
     velocityConfig,
     ffxivRangeMode,
-    keyboardLayout,
+    keybindings,
     baseOctave,
     transpose,
     sustainRelease,
@@ -55,10 +61,21 @@ export function InputControls(props: InputControlsProps) {
     onToggleFfxivRange,
     onChangeSustainRelease,
     onChangeKeyboardLayout,
+    onOpenKeybindingModal,
     onChangeOctave,
     onChangeTranspose,
     onPanic,
   } = props;
+
+  const keyboardLayout = keybindings.layout;
+  const sustainKeyLabel = keybindings.actions.sustain
+    ? formatKeyCodeLabel(keybindings.actions.sustain)
+    : '未綁定';
+  const octaveDownLabel = formatKeyCodeLabel(keybindings.actions.octaveDown);
+  const octaveUpLabel = formatKeyCodeLabel(keybindings.actions.octaveUp);
+  const transposeDownLabel = formatKeyCodeLabel(keybindings.actions.transposeDown);
+  const transposeUpLabel = formatKeyCodeLabel(keybindings.actions.transposeUp);
+  const effMods = getEffectiveAccidentalModifiers(keybindings);
 
   return (
     <section className="flex flex-col gap-3 overflow-y-auto p-3 text-xs">
@@ -235,7 +252,7 @@ export function InputControls(props: InputControlsProps) {
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-eorzea-muted">
-          <span>延音踏板 (CC64 / 空白鍵)</span>
+          <span>延音踏板 (CC64 / {sustainKeyLabel})</span>
           <span className={sustainActive ? 'font-semibold text-eorzea-aether' : ''}>
             {sustainActive ? '踩下中' : '釋放'}
           </span>
@@ -244,18 +261,27 @@ export function InputControls(props: InputControlsProps) {
 
       {/* Computer Keyboard Layout */}
       <div className="space-y-2 border-t border-eorzea-border/60 pt-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="flex items-center gap-1.5 font-semibold text-eorzea-ivory">
             <Keyboard className="h-3.5 w-3.5 text-eorzea-gold" />
             電腦鍵盤演奏
           </h3>
+          <button
+            type="button"
+            onClick={onOpenKeybindingModal}
+            className="flex items-center gap-1 rounded border border-eorzea-gold/50 bg-eorzea-gold/10 px-2 py-0.5 text-[11px] font-medium text-eorzea-goldBright transition-colors duration-150 hover:bg-eorzea-gold/20"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            按鍵設定
+          </button>
         </div>
 
-        <div className="grid grid-cols-3 rounded border border-eorzea-border bg-eorzea-bg/60 p-0.5">
+        <div className="grid grid-cols-4 rounded border border-eorzea-border bg-eorzea-bg/60 p-0.5">
           {(
             [
-              ['piano', '鋼琴鍵位'],
-              ['ffxiv', 'FFXIV 鍵位'],
+              ['piano', '鋼琴'],
+              ['ffxiv', 'FFXIV'],
+              ['custom', '自訂'],
               ['off', '關閉'],
             ] as const
           ).map(([mode, label]) => (
@@ -321,10 +347,18 @@ export function InputControls(props: InputControlsProps) {
         </div>
 
         {keyboardLayout !== 'off' && (
-          <p className="text-[11px] leading-relaxed text-eorzea-muted">
+          <p className="text-[11px] leading-relaxed text-eorzea-muted tabular-nums">
             {keyboardLayout === 'piano'
-              ? '下排 Z–M / 上排 Q–P 演奏，[ / ] 切換八度，空白鍵為延音踏板。'
-              : 'Z–M 低音 / A–K 中音 / Q–I 高音，按住 Shift 升半音、Alt 降半音。'}
+              ? `下排 Z–M / 上排 Q–P 演奏；八度 ${octaveDownLabel} / ${octaveUpLabel}，移調 ${transposeDownLabel} / ${transposeUpLabel}，延音 ${sustainKeyLabel}。`
+              : keyboardLayout === 'ffxiv'
+                ? `Z–M 低音 / A–K 中音 / Q–I 高音，按住 Shift 升半音、Alt 降半音；延音 ${sustainKeyLabel}。`
+                : `自訂鍵位（八度 ${octaveDownLabel} / ${octaveUpLabel}，移調 ${transposeDownLabel} / ${transposeUpLabel}，延音 ${sustainKeyLabel}${
+                    effMods.sharp !== 'none' || effMods.flat !== 'none'
+                      ? `，修飾鍵 ${effMods.sharp !== 'none' ? `升 ${effMods.sharp}` : ''}${
+                          effMods.sharp !== 'none' && effMods.flat !== 'none' ? ' / ' : ''
+                        }${effMods.flat !== 'none' ? `降 ${effMods.flat}` : ''}`
+                      : ''
+                  }）。`}
           </p>
         )}
       </div>
