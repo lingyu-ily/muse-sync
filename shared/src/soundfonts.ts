@@ -18,6 +18,12 @@ export interface SoundFontCatalogDefinition {
   fileName: string;
   format: SoundFontFormat;
   tier: 'core' | 'flagship';
+  /** Built-in transitional/fallback base SoundFont (e.g. FFXIV native pack) */
+  isBase?: boolean;
+  /** Bundled directly inside the repository (no external download required) */
+  bundled?: boolean;
+  /** Uses native FFXIV program/key-zone mapping instead of GM drum/power-chord expansion */
+  nativeFfxivMapping?: boolean;
   /** Expected file size in bytes (used before file exists on disk) */
   sizeBytes: number;
   /** Equivalent uncompressed SF2 size in MB for SF3 banks */
@@ -36,6 +42,9 @@ export interface SoundFontCatalogEntry {
   fileName: string;
   format: SoundFontFormat;
   tier: 'core' | 'flagship' | 'server-local';
+  isBase?: boolean;
+  bundled?: boolean;
+  nativeFfxivMapping?: boolean;
   sizeBytes: number;
   actualSizeBytes?: number;
   uncompressedHintMB?: number;
@@ -51,6 +60,7 @@ export interface SoundFontCatalogEntry {
 
 export interface SoundFontCatalogResponse {
   defaultId: string;
+  baseId: string;
   onDemandEnabled: boolean;
   items: SoundFontCatalogEntry[];
 }
@@ -59,10 +69,12 @@ export interface SoundFontHealthSummary {
   readyCount: number;
   totalCatalog: number;
   defaultId: string;
+  baseId: string;
   onDemandEnabled: boolean;
 }
 
 export const DEFAULT_SOUNDFONT_ID = 'musescore-general';
+export const BASE_SOUNDFONT_ID = 'ffxiv-base';
 
 export const CURATED_SOUNDFONTS: readonly SoundFontCatalogDefinition[] = [
   // ---------- Core Pack (~125 MB total, preloaded by default) ----------
@@ -132,19 +144,21 @@ export const CURATED_SOUNDFONTS: readonly SoundFontCatalogDefinition[] = [
     ],
   },
   {
-    id: 'timgm6mb',
-    name: 'TimGM6mb (輕量)',
-    fileName: 'TimGM6mb.sf2',
-    format: 'sf2',
+    id: 'ffxiv-base',
+    name: 'FFXIV 原生音色 (基底)',
+    fileName: 'FFXIV_Bard_Performance.sf3',
+    format: 'sf3',
     tier: 'core',
-    sizeBytes: 5_994_284,
-    license: 'GPL',
-    description: '超輕量經典 GM 音色庫（約 6 MB），適合低頻寬網路或行動裝置快速載入。',
-    tags: ['輕量快速', '低頻寬'],
-    urls: [
-      'https://raw.githubusercontent.com/craffel/pretty-midi/main/pretty_midi/TimGM6mb.sf2',
-      'https://raw.githubusercontent.com/arbruijn/TimGM6mb/master/TimGM6mb.sf2',
-    ],
+    isBase: true,
+    bundled: true,
+    nativeFfxivMapping: true,
+    sizeBytes: 3_420_452,
+    uncompressedHintMB: 22,
+    license: 'Square Enix / FFXIV Bard Performance',
+    description:
+      '內建 FFXIV 吟遊詩人全套 28 種原生採樣（含電吉他與打擊鍵區分層），僅 3.3 MB；下載其他音色期間自動作為過渡基底發聲，也可隨時手動選用。',
+    tags: ['基底音色', 'FFXIV 原生', '秒載入'],
+    urls: [],
   },
 
   // ---------- Flagship Pack (140-236 MB each, on-demand server download or SOUNDFONT_PACK=full) ----------
@@ -203,9 +217,20 @@ export function getCuratedSoundFont(id: string): SoundFontCatalogDefinition | un
   return CURATED_SOUNDFONT_MAP.get(id);
 }
 
+export function isNativeFfxivSoundFont(id: string | null | undefined): boolean {
+  if (!id) return false;
+  return Boolean(CURATED_SOUNDFONT_MAP.get(id)?.nativeFfxivMapping);
+}
+
+export function normalizeSavedSoundFontId(id: string | null | undefined): string | null {
+  if (!id) return null;
+  if (id === 'timgm6mb') return BASE_SOUNDFONT_ID;
+  return id;
+}
+
 export function getSoundFontsForPack(pack: SoundFontPackProfile): readonly SoundFontCatalogDefinition[] {
   if (pack === 'lite') {
-    return CURATED_SOUNDFONTS.filter((sf) => sf.id === 'musescore-general' || sf.id === 'timgm6mb');
+    return CURATED_SOUNDFONTS.filter((sf) => sf.id === 'musescore-general' || sf.id === BASE_SOUNDFONT_ID);
   }
   if (pack === 'full') {
     return CURATED_SOUNDFONTS;

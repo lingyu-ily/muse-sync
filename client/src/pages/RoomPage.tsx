@@ -1621,9 +1621,11 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               type="button"
               onClick={() => setSfModalOpen(true)}
               title={
-                !isHost && isSyncedWithHost
-                  ? '切換高品質 SoundFont 音色庫（目前已與房主音色同步）'
-                  : '切換高品質 SoundFont 音色庫、試聽樂器、調整空間殘響或管理全房同步'
+                sfInfo.status === 'loading' && sfInfo.activePlaybackName
+                  ? `${sfInfo.name}（目前以「${sfInfo.activePlaybackName}」持續發聲）`
+                  : !isHost && isSyncedWithHost
+                    ? '切換高品質 SoundFont 音色庫（目前已與房主音色同步）'
+                    : '切換高品質 SoundFont 音色庫、試聽樂器、調整空間殘響或管理全房同步'
               }
               className={`flex items-center gap-1.5 rounded border px-2.5 py-1 transition-colors duration-150 ${
                 sfInfo.status === 'loading'

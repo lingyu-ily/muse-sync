@@ -12,6 +12,7 @@
     "setup:soundfont": "node scripts/download-soundfont.mjs",
     "setup:soundfont:lite": "node scripts/download-soundfont.mjs --lite",
     "setup:soundfont:full": "node scripts/download-soundfont.mjs --full",
+    "build:ffxiv-soundfont": "node scripts/build-ffxiv-soundfont.mjs",
     "dev": "concurrently -n server,client -c cyan,yellow \"npm run dev -w @muse-sync/server\" \"npm run dev -w @muse-sync/client\"",
     "build:shared": "npm run build -w @muse-sync/shared",
     "build:client": "npm run build -w @muse-sync/client",

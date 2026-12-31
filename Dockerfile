@@ -82,6 +82,7 @@ RUN npm install --omit=dev --workspace=@muse-sync/shared --workspace=@muse-sync/
 
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/server/dist ./server/dist
+COPY --from=builder /app/server/assets ./server/assets
 COPY --from=builder /app/server/public ./server/public
 COPY --from=builder /app/client/dist ./client/dist
 

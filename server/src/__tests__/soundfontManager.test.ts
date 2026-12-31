@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CURATED_SOUNDFONTS, DEFAULT_SOUNDFONT_ID } from '@muse-sync/shared';
+import {
+  BASE_SOUNDFONT_ID,
+  CURATED_SOUNDFONTS,
+  DEFAULT_SOUNDFONT_ID,
+  expandInstrumentNotes,
+  normalizeSavedSoundFontId,
+  resolveInstrumentMidiTarget,
+} from '@muse-sync/shared';
 import { SoundFontManager } from '../soundfontManager.js';
 
 function createValidSfBuffer(sizeBytes = 120_000): Buffer {
@@ -40,15 +47,75 @@ describe('SoundFontManager', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('reports curated catalog with remote status when directory is empty', () => {
+  it('reports curated catalog with remote status for downloadable banks when directory is empty', () => {
     const manager = new SoundFontManager({ soundfontsDir: tmpDir });
     const catalog = manager.getCatalog();
 
     expect(catalog.onDemandEnabled).toBe(true);
+    expect(catalog.baseId).toBe(BASE_SOUNDFONT_ID);
     expect(catalog.items.length).toBe(CURATED_SOUNDFONTS.length);
-    expect(catalog.items.every((i) => i.availability === 'remote')).toBe(true);
+    const downloadable = catalog.items.filter((i) => !i.bundled);
+    expect(downloadable.every((i) => i.availability === 'remote')).toBe(true);
+    const base = catalog.items.find((i) => i.id === BASE_SOUNDFONT_ID);
+    expect(base?.isBase).toBe(true);
+    expect(base?.availability).toBe('error');
     expect(catalog.defaultId).toBe(DEFAULT_SOUNDFONT_ID);
     expect(manager.hasAnyReadySoundFont()).toBe(false);
+  });
+
+  it('serves bundled FFXIV base SF3 from bundledSoundfontsDir while keeping MuseScore General as default', () => {
+    const bundledDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-sync-bundled-sf-'));
+    try {
+      fs.writeFileSync(path.join(bundledDir, 'FFXIV_Bard_Performance.sf3'), createValidSfBuffer(160_000));
+      fs.writeFileSync(path.join(tmpDir, 'MuseScore_General.sf3'), createValidSfBuffer(180_000));
+      // Legacy TimGM6mb.sf2 left on disk should be ignored rather than shown under server-local
+      fs.writeFileSync(path.join(tmpDir, 'TimGM6mb.sf2'), createValidSfBuffer(150_000));
+
+      const manager = new SoundFontManager({
+        soundfontsDir: tmpDir,
+        bundledSoundfontsDir: bundledDir,
+      });
+      const catalog = manager.getCatalog();
+
+      const base = catalog.items.find((i) => i.id === BASE_SOUNDFONT_ID);
+      expect(base?.availability).toBe('ready');
+      expect(base?.actualSizeBytes).toBe(160_000);
+      expect(base?.isBase).toBe(true);
+      expect(base?.nativeFfxivMapping).toBe(true);
+      expect(catalog.defaultId).toBe(DEFAULT_SOUNDFONT_ID);
+      expect(catalog.items.some((i) => i.fileName === 'TimGM6mb.sf2')).toBe(false);
+    } finally {
+      fs.rmSync(bundledDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles native FFXIV drum routing, power chord single-note playback, and legacy timgm6mb migration', () => {
+    expect(normalizeSavedSoundFontId('timgm6mb')).toBe(BASE_SOUNDFONT_ID);
+    expect(normalizeSavedSoundFontId('musescore-general')).toBe('musescore-general');
+
+    // Standard GM mode
+    expect(resolveInstrumentMidiTarget('bongo')).toEqual({ program: 0, isDrum: true });
+    expect(expandInstrumentNotes('guitar_power_chords', 52)).toEqual([52, 59, 64]);
+
+    // Native FFXIV mode
+    expect(resolveInstrumentMidiTarget('bongo', { nativeFfxiv: true })).toEqual({
+      program: 96,
+      isDrum: false,
+    });
+    expect(resolveInstrumentMidiTarget('bass_drum', { nativeFfxiv: true })).toEqual({
+      program: 97,
+      isDrum: false,
+    });
+    expect(resolveInstrumentMidiTarget('snare_drum', { nativeFfxiv: true })).toEqual({
+      program: 98,
+      isDrum: false,
+    });
+    expect(resolveInstrumentMidiTarget('cymbal', { nativeFfxiv: true })).toEqual({
+      program: 99,
+      isDrum: false,
+    });
+    expect(expandInstrumentNotes('bongo', 64, { nativeFfxiv: true })).toEqual([64]);
+    expect(expandInstrumentNotes('guitar_power_chords', 52, { nativeFfxiv: true })).toEqual([52]);
   });
 
   it('detects ready curated banks, ignores .part files, and discovers local custom sf2/sf3 files', () => {

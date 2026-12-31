@@ -27,11 +27,13 @@ const DEFAULT_MAX_PLAYERS = Number(process.env.DEFAULT_MAX_PLAYERS || 8);
 const SERVER_INSTANCE_ID = crypto.randomUUID();
 
 const soundfontsDir = path.resolve(__dirname, '../public/soundfonts');
+const bundledSoundfontsDir = path.resolve(__dirname, '../assets/soundfonts');
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
 const SOUNDFONT_ON_DEMAND = (process.env.SOUNDFONT_ON_DEMAND ?? 'true').toLowerCase() !== 'false';
 
 const soundFontManager = new SoundFontManager({
   soundfontsDir,
+  bundledSoundfontsDir,
   onDemandEnabled: SOUNDFONT_ON_DEMAND,
 });
 
@@ -332,18 +334,20 @@ app.get('/api/rooms/:code/scores/:scoreId', (req, res) => {
 
 // ---------- Static SoundFonts ----------
 
-app.use(
-  '/soundfonts',
-  express.static(soundfontsDir, {
-    maxAge: '30d',
-    setHeaders: (res, filePath) => {
-      if (filePath.endsWith('.sf2') || filePath.endsWith('.sf3')) {
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('Accept-Ranges', 'bytes');
-      }
-    },
-  })
-);
+const soundfontStaticOptions = {
+  maxAge: '30d',
+  setHeaders: (res: express.Response, filePath: string) => {
+    if (filePath.endsWith('.sf2') || filePath.endsWith('.sf3')) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Accept-Ranges', 'bytes');
+    }
+  },
+};
+
+app.use('/soundfonts', express.static(soundfontsDir, soundfontStaticOptions));
+if (fs.existsSync(bundledSoundfontsDir)) {
+  app.use('/soundfonts', express.static(bundledSoundfontsDir, soundfontStaticOptions));
+}
 
 // ---------- Static Frontend SPA ----------
 

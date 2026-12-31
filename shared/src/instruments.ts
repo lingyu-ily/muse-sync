@@ -54,6 +54,8 @@ export interface FfxivInstrument {
   nameZh: string;
   nameEn: string;
   gmProgram: number;
+  /** Melodic Bank 0 program used when the native FFXIV Bard Performance bank is active */
+  ffxivProgram?: number;
   isDrum: boolean;
   /** If isDrum is true, maps incoming pitch classes to GM drum MIDI keys */
   drumNotes?: number[];
@@ -181,6 +183,7 @@ export const FFXIV_INSTRUMENTS: readonly FfxivInstrument[] = [
     nameZh: '邦哥鼓',
     nameEn: 'Bongo',
     gmProgram: 0,
+    ffxivProgram: 96,
     isDrum: true,
     drumNotes: [61, 60, 64, 63, 62], // Low Bongo, Hi Bongo, Low Conga, Open Hi Conga, Mute Hi Conga
     fallbackType: 'drum',
@@ -191,6 +194,7 @@ export const FFXIV_INSTRUMENTS: readonly FfxivInstrument[] = [
     nameZh: '大鼓',
     nameEn: 'Bass Drum',
     gmProgram: 0,
+    ffxivProgram: 97,
     isDrum: true,
     drumNotes: [35, 36], // Acoustic Bass Drum, Bass Drum 1
     fallbackType: 'drum',
@@ -201,6 +205,7 @@ export const FFXIV_INSTRUMENTS: readonly FfxivInstrument[] = [
     nameZh: '小鼓',
     nameEn: 'Snare Drum',
     gmProgram: 0,
+    ffxivProgram: 98,
     isDrum: true,
     drumNotes: [38, 37, 40], // Acoustic Snare, Side Stick, Electric Snare
     fallbackType: 'drum',
@@ -211,6 +216,7 @@ export const FFXIV_INSTRUMENTS: readonly FfxivInstrument[] = [
     nameZh: '鈸',
     nameEn: 'Cymbal',
     gmProgram: 0,
+    ffxivProgram: 99,
     isDrum: true,
     drumNotes: [49, 57, 51, 55, 46], // Crash 1, Crash 2, Ride 1, Splash, Open Hi-Hat
     fallbackType: 'cymbal',
@@ -387,14 +393,45 @@ export function applyRangeLimit(
   return folded;
 }
 
+export interface InstrumentMidiTarget {
+  program: number;
+  isDrum: boolean;
+}
+
+/**
+ * Resolves the MIDI Bank/Program target for an FFXIV instrument.
+ * When the native FFXIV Bard Performance bank is active, unpitched percussion
+ * routes to its native Bank 0 key-zoned presets (P96-P99) instead of GM Bank 128.
+ */
+export function resolveInstrumentMidiTarget(
+  instrumentId: FfxivInstrumentId,
+  options?: { nativeFfxiv?: boolean }
+): InstrumentMidiTarget {
+  const inst = getInstrument(instrumentId);
+  if (options?.nativeFfxiv && inst.ffxivProgram !== undefined) {
+    return { program: inst.ffxivProgram, isDrum: false };
+  }
+  return { program: inst.gmProgram, isDrum: inst.isDrum };
+}
+
 /**
  * Resolves the actual MIDI note(s) to send to the synth for a given FFXIV instrument.
- * - Power Chords expands root -> [root, root+7, root+12] (capped <= 127)
- * - Unpitched drum instruments map incoming keys across their authentic GM drum kit notes
+ * - On standard GM SoundFonts: Power Chords expands root -> [root, root+7, root+12] and drums map to GM drum notes.
+ * - On the native FFXIV SoundFont: Power Chords samples already contain full power chords and drums use native key zones.
  */
-export function expandInstrumentNotes(instrumentId: FfxivInstrumentId, midiNote: number): number[] {
+export function expandInstrumentNotes(
+  instrumentId: FfxivInstrumentId,
+  midiNote: number,
+  options?: { nativeFfxiv?: boolean }
+): number[] {
   const inst = getInstrument(instrumentId);
   const note = Math.max(0, Math.min(127, Math.round(midiNote)));
+
+  if (options?.nativeFfxiv) {
+    if ((inst.isDrum && inst.ffxivProgram !== undefined) || inst.isPowerChord) {
+      return [note];
+    }
+  }
 
   if (inst.isDrum && inst.drumNotes && inst.drumNotes.length > 0) {
     // Map pitch across the available drum variations smoothly

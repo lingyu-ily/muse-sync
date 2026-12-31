@@ -4,11 +4,13 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const targetDir = path.resolve(__dirname, '../server/public/soundfonts');
-
-const TIMGM_LEGACY_SIZE = 5_994_284;
+const bundledBasePath = path.resolve(
+  __dirname,
+  '../server/assets/soundfonts/FFXIV_Bard_Performance.sf3'
+);
 
 const CURATED_PACKS = [
-  // Core pack (~125 MB total)
+  // Core pack (~120 MB total; built-in FFXIV base SF3 is bundled in server/assets/soundfonts)
   {
     id: 'musescore-general',
     name: 'MuseScore General (SF3)',
@@ -50,17 +52,6 @@ const CURATED_PACKS = [
     urls: [
       'https://archive.org/download/free-soundfonts-sf2-2019-04/ChoriumRevA.SF2',
       'https://archive.org/download/soundfonts_201910/ChoriumRevA.SF2',
-    ],
-  },
-  {
-    id: 'timgm6mb',
-    name: 'TimGM6mb (輕量)',
-    fileName: 'TimGM6mb.sf2',
-    tier: 'core',
-    lite: true,
-    urls: [
-      'https://raw.githubusercontent.com/craffel/pretty-midi/main/pretty_midi/TimGM6mb.sf2',
-      'https://raw.githubusercontent.com/arbruijn/TimGM6mb/master/TimGM6mb.sf2',
     ],
   },
 
@@ -248,16 +239,6 @@ async function downloadToFile(url, dest, label) {
 async function downloadWithMirrors(item) {
   const dest = path.join(targetDir, item.fileName);
 
-  // Reuse legacy default.sf2 if it is TimGM6mb to avoid an extra download
-  if (item.id === 'timgm6mb' && !isValidSoundFontFile(dest)) {
-    const legacyPath = path.join(targetDir, 'default.sf2');
-    if (isValidSoundFontFile(legacyPath) && fs.statSync(legacyPath).size === TIMGM_LEGACY_SIZE) {
-      fs.copyFileSync(legacyPath, dest);
-      console.log(`[Muse-Sync] 已沿用既有 TimGM6mb 檔案至 ${item.fileName}`);
-      return true;
-    }
-  }
-
   if (isValidSoundFontFile(dest)) {
     const sizeMB = (fs.statSync(dest).size / (1024 * 1024)).toFixed(2);
     console.log(`[Muse-Sync] ${item.name} (${item.fileName}, ${sizeMB} MB) 已存在，略過下載。`);
@@ -322,6 +303,13 @@ async function main() {
   for (const item of selected) {
     const ok = await downloadWithMirrors(item);
     if (ok) okCount++;
+  }
+
+  if (isValidSoundFontFile(bundledBasePath)) {
+    const baseSizeMB = (fs.statSync(bundledBasePath).size / (1024 * 1024)).toFixed(2);
+    console.log(
+      `[Muse-Sync] 內建 FFXIV 基底音色已就緒: ${path.basename(bundledBasePath)} (${baseSizeMB} MB)`
+    );
   }
 
   console.log(`[Muse-Sync] SoundFont 安裝作業結束：${okCount}/${selected.length} 套就緒。`);

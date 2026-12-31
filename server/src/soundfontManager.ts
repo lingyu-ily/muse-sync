@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BASE_SOUNDFONT_ID,
   CURATED_SOUNDFONTS,
   DEFAULT_SOUNDFONT_ID,
   getCuratedSoundFont,
@@ -14,6 +15,7 @@ import {
 
 const MIN_VALID_SF_BYTES = 100_000;
 const TIMGM_LEGACY_SIZE = 5_994_284;
+const LEGACY_IGNORED_FILENAMES = new Set(['timgm6mb.sf2']);
 
 interface ActiveDownload {
   progress: SoundFontDownloadProgress;
@@ -22,6 +24,8 @@ interface ActiveDownload {
 
 export interface SoundFontManagerOptions {
   soundfontsDir: string;
+  /** Optional tracked directory containing bundled built-in soundfonts (e.g. FFXIV base SF3) */
+  bundledSoundfontsDir?: string;
   onDemandEnabled?: boolean;
   fetchImpl?: typeof fetch;
 }
@@ -70,6 +74,7 @@ function friendlyNameFromFile(fileName: string): string {
 
 export class SoundFontManager {
   private readonly soundfontsDir: string;
+  private readonly bundledSoundfontsDir?: string;
   private readonly onDemandEnabled: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly activeDownloads = new Map<string, ActiveDownload>();
@@ -77,13 +82,23 @@ export class SoundFontManager {
 
   constructor(options: SoundFontManagerOptions) {
     this.soundfontsDir = options.soundfontsDir;
+    this.bundledSoundfontsDir = options.bundledSoundfontsDir;
     this.onDemandEnabled = options.onDemandEnabled ?? true;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  private checkCuratedFileOnDisk(def: SoundFontCatalogDefinition): { valid: boolean; sizeBytes: number } {
+    const primary = isValidSoundFontOnDisk(path.join(this.soundfontsDir, def.fileName));
+    if (primary.valid) return primary;
+    if (def.bundled && this.bundledSoundfontsDir) {
+      const bundled = isValidSoundFontOnDisk(path.join(this.bundledSoundfontsDir, def.fileName));
+      if (bundled.valid) return bundled;
+    }
+    return primary;
+  }
+
   private buildCuratedEntry(def: SoundFontCatalogDefinition): SoundFontCatalogEntry {
-    const filePath = path.join(this.soundfontsDir, def.fileName);
-    const check = isValidSoundFontOnDisk(filePath);
+    const check = this.checkCuratedFileOnDisk(def);
     const active = this.activeDownloads.get(def.id);
     const errMsg = this.lastErrors.get(def.id);
 
@@ -94,6 +109,8 @@ export class SoundFontManager {
       availability = 'downloading';
     } else if (errMsg) {
       availability = 'error';
+    } else if (def.bundled && def.urls.length === 0) {
+      availability = 'error';
     }
 
     return {
@@ -102,6 +119,9 @@ export class SoundFontManager {
       fileName: def.fileName,
       format: def.format,
       tier: def.tier,
+      isBase: def.isBase,
+      bundled: def.bundled,
+      nativeFfxivMapping: def.nativeFfxivMapping,
       sizeBytes: check.valid ? check.sizeBytes : def.sizeBytes,
       actualSizeBytes: check.valid ? check.sizeBytes : undefined,
       uncompressedHintMB: def.uncompressedHintMB,
@@ -112,15 +132,17 @@ export class SoundFontManager {
       url: `/soundfonts/${encodeURIComponent(def.fileName)}`,
       availability,
       downloadProgress: active ? { ...active.progress } : undefined,
-      errorMessage: availability === 'error' ? errMsg : undefined,
+      errorMessage:
+        availability === 'error'
+          ? errMsg || (def.bundled ? '伺服器缺少內建基底音色檔' : undefined)
+          : undefined,
     };
   }
 
-  private discoverLocalEntries(curatedItems: SoundFontCatalogEntry[]): SoundFontCatalogEntry[] {
+  private discoverLocalEntries(): SoundFontCatalogEntry[] {
     if (!fs.existsSync(this.soundfontsDir)) return [];
 
     const curatedFileNames = new Set(CURATED_SOUNDFONTS.map((sf) => sf.fileName.toLowerCase()));
-    const hasTimGmReady = curatedItems.some((item) => item.id === 'timgm6mb' && item.availability === 'ready');
 
     const locals: SoundFontCatalogEntry[] = [];
     let dirEntries: string[];
@@ -133,6 +155,7 @@ export class SoundFontManager {
     for (const fileName of dirEntries) {
       const lower = fileName.toLowerCase();
       if (lower.endsWith('.part')) continue;
+      if (LEGACY_IGNORED_FILENAMES.has(lower)) continue;
       const format = detectFormat(fileName);
       if (!format) continue;
       if (curatedFileNames.has(lower)) continue;
@@ -141,8 +164,8 @@ export class SoundFontManager {
       const check = isValidSoundFontOnDisk(filePath);
       if (!check.valid) continue;
 
-      // Avoid showing duplicate legacy default.sf2 when it is just the old TimGM6mb copy
-      if (lower === 'default.sf2' && hasTimGmReady && check.sizeBytes === TIMGM_LEGACY_SIZE) {
+      // Avoid showing legacy TimGM6mb default.sf2 left over from earlier versions
+      if (lower === 'default.sf2' && check.sizeBytes === TIMGM_LEGACY_SIZE) {
         continue;
       }
 
@@ -189,8 +212,13 @@ export class SoundFontManager {
     const preferredDefault = items.find((i) => i.id === DEFAULT_SOUNDFONT_ID && i.availability === 'ready');
     if (preferredDefault) return preferredDefault.id;
 
-    const firstReadyCore = items.find((i) => i.tier === 'core' && i.availability === 'ready');
-    if (firstReadyCore) return firstReadyCore.id;
+    const firstReadyNonBaseCore = items.find(
+      (i) => i.tier === 'core' && !i.isBase && i.availability === 'ready'
+    );
+    if (firstReadyNonBaseCore) return firstReadyNonBaseCore.id;
+
+    const baseReady = items.find((i) => i.id === BASE_SOUNDFONT_ID && i.availability === 'ready');
+    if (baseReady) return baseReady.id;
 
     const anyReady = items.find((i) => i.availability === 'ready');
     if (anyReady) return anyReady.id;
@@ -200,12 +228,13 @@ export class SoundFontManager {
 
   getCatalog(): SoundFontCatalogResponse {
     const curatedItems = CURATED_SOUNDFONTS.map((def) => this.buildCuratedEntry(def));
-    const localItems = this.discoverLocalEntries(curatedItems);
+    const localItems = this.discoverLocalEntries();
     const items = [...curatedItems, ...localItems];
     const defaultId = this.resolveDefaultId(items);
 
     return {
       defaultId,
+      baseId: BASE_SOUNDFONT_ID,
       onDemandEnabled: this.onDemandEnabled,
       items,
     };
@@ -223,6 +252,7 @@ export class SoundFontManager {
       readyCount,
       totalCatalog: CURATED_SOUNDFONTS.length,
       defaultId: catalog.defaultId,
+      baseId: BASE_SOUNDFONT_ID,
       onDemandEnabled: this.onDemandEnabled,
     };
   }
@@ -246,6 +276,15 @@ export class SoundFontManager {
     const current = this.buildCuratedEntry(def);
     if (current.availability === 'ready') {
       return { ok: true, status: 'ready', item: current };
+    }
+
+    if (def.urls.length === 0) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        message: '此內建音色檔未安裝於伺服器資產目錄且不支援遠端下載',
+      };
     }
 
     if (!this.onDemandEnabled) {

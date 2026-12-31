@@ -1,11 +1,15 @@
 import {
+  BASE_SOUNDFONT_ID,
   DEFAULT_SOUNDFONT_ID,
   DEFAULT_SUSTAIN_RELEASE_LEVEL,
   cc72ToFallbackReleaseMultiplier,
   expandInstrumentNotes,
   getInstrument,
   getSustainReleaseParams,
+  isNativeFfxivSoundFont,
+  normalizeSavedSoundFontId,
   normalizeSustainRelease,
+  resolveInstrumentMidiTarget,
   type FfxivInstrumentId,
   type SoundFontCatalogEntry,
   type SoundFontCatalogResponse,
@@ -54,8 +58,19 @@ export interface SoundFontInfo {
   isCustom: boolean;
   source: SoundFontSource;
   reverbLevel: number;
+  /** Currently mounted SoundFont continuing playback while another bank is downloading/loading */
+  activePlaybackId?: string | null;
+  activePlaybackName?: string | null;
   progress?: SoundFontLoadProgress;
   error?: string;
+}
+
+interface MountedSoundBank {
+  id: string;
+  name: string;
+  isCustom: boolean;
+  source: SoundFontSource;
+  nativeFfxiv: boolean;
 }
 
 export interface MemberMixerState {
@@ -83,7 +98,7 @@ type StatusListener = (info: SoundFontInfo) => void;
 
 function readSavedSoundFontId(): string | null {
   try {
-    return localStorage.getItem(SELECTED_SF_PREF_KEY) || null;
+    return normalizeSavedSoundFontId(localStorage.getItem(SELECTED_SF_PREF_KEY));
   } catch {
     return null;
   }
@@ -184,6 +199,7 @@ export class MuseAudioEngine {
   private compressor: DynamicsCompressorNode | null = null;
   private synth: WorkletSynthesizer | null = null;
   private workletModuleLoaded = false;
+  private mountedBank: MountedSoundBank | null = null;
   private fallback: FallbackSynth | null = null;
   private recorder: EnsembleRecorder | null = null;
 
@@ -264,9 +280,21 @@ export class MuseAudioEngine {
     }
   }
 
+  private isSynthPlayable(): boolean {
+    return Boolean(this.synth && this.mountedBank);
+  }
+
+  private isNativeFfxivActive(): boolean {
+    return Boolean(this.mountedBank?.nativeFfxiv);
+  }
+
   private setStatus(next: Omit<SoundFontInfo, 'reverbLevel'>): void {
     const merged: SoundFontInfo = {
       ...next,
+      activePlaybackId:
+        next.status === 'loading' ? (this.mountedBank?.id ?? null) : (next.activeId ?? null),
+      activePlaybackName:
+        next.status === 'loading' ? (this.mountedBank?.name ?? null) : next.name,
       reverbLevel: this.reverbLevel,
     };
     this.sfInfo = merged;
@@ -390,7 +418,7 @@ export class MuseAudioEngine {
     return this.loadToken === token;
   }
 
-  private async applyBufferToSynth(buffer: ArrayBuffer): Promise<void> {
+  private async applyBufferToSynth(buffer: ArrayBuffer, meta: MountedSoundBank): Promise<void> {
     if (!isValidRiffSoundFont(buffer)) {
       throw new Error('音色檔格式無效（須為有效的 SF2 或 SF3 檔案）');
     }
@@ -402,8 +430,52 @@ export class MuseAudioEngine {
 
     await synth.soundBankManager.addSoundBank(buffer.slice(0), 'main');
     await synth.isReady;
+    this.mountedBank = meta;
     this.applyReverbToSynth();
     this.resyncAllBindings();
+  }
+
+  /**
+   * Quickly mounts the bundled FFXIV base SoundFont into the synthesizer when no SoundBank
+   * is mounted yet so the musician hears authentic FFXIV instruments immediately while a
+   * larger SoundFont (e.g. MuseScore General or a flagship bank) downloads in the background.
+   */
+  private async tryMountBaseSoundFontIfIdle(
+    catalog: SoundFontCatalogResponse | null,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (this.mountedBank) return true;
+    const baseId = catalog?.baseId || BASE_SOUNDFONT_ID;
+    const baseEntry = catalog?.items.find((i) => i.id === baseId && i.availability === 'ready');
+    if (!baseEntry) return false;
+
+    try {
+      const cached = await loadCatalogCache(baseEntry.id);
+      if (signal?.aborted || this.mountedBank) return Boolean(this.mountedBank);
+
+      let buffer: ArrayBuffer;
+      if (cached && isValidRiffSoundFont(cached.data)) {
+        buffer = cached.data;
+      } else {
+        const resp = await fetch(baseEntry.url, { signal });
+        if (!resp.ok) return false;
+        buffer = await resp.arrayBuffer();
+        if (signal?.aborted || this.mountedBank) return Boolean(this.mountedBank);
+        if (!isValidRiffSoundFont(buffer)) return false;
+        void saveCatalogCache(baseEntry.id, baseEntry.name, baseEntry.fileName, buffer.slice(0));
+      }
+
+      await this.applyBufferToSynth(buffer, {
+        id: baseEntry.id,
+        name: baseEntry.name,
+        isCustom: false,
+        source: 'catalog',
+        nativeFfxiv: Boolean(baseEntry.nativeFfxivMapping ?? isNativeFfxivSoundFont(baseEntry.id)),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async fetchServerCatalog(): Promise<SoundFontCatalogResponse | null> {
@@ -495,6 +567,8 @@ export class MuseAudioEngine {
     // 3. Query server SoundFont catalog
     const catalog = await this.fetchServerCatalog();
     if (catalog && catalog.items.length > 0) {
+      const baseId = catalog.baseId || BASE_SOUNDFONT_ID;
+      const baseEntry = catalog.items.find((i) => i.id === baseId && i.availability === 'ready');
       const savedEntry = savedId ? catalog.items.find((i) => i.id === savedId) : undefined;
       const defaultEntry =
         catalog.items.find((i) => i.id === catalog.defaultId) ??
@@ -502,7 +576,7 @@ export class MuseAudioEngine {
         catalog.items.find((i) => i.availability === 'ready') ??
         catalog.items[0];
 
-      // Build ordered candidate list: saved preference -> default -> any ready entry
+      // Build ordered candidate list: saved preference -> default -> other ready entries -> base
       const candidates: SoundFontCatalogEntry[] = [];
       const pushUnique = (entry?: SoundFontCatalogEntry) => {
         if (entry && !candidates.some((c) => c.id === entry.id)) {
@@ -515,17 +589,52 @@ export class MuseAudioEngine {
       }
       pushUnique(defaultEntry);
       for (const item of catalog.items) {
-        if (item.availability === 'ready') pushUnique(item);
+        if (item.availability === 'ready' && item.id !== baseId) pushUnique(item);
+      }
+      pushUnique(baseEntry);
+
+      // Cold-start transitional base layer: if the first target is not yet cached locally
+      // and is not already the base SoundFont, mount the lightweight FFXIV base SF3 first
+      // so the player gets immediate FFXIV audio while the default/target bank downloads.
+      const primaryTarget = candidates[0];
+      if (!this.mountedBank && primaryTarget && baseEntry && primaryTarget.id !== baseEntry.id) {
+        const cachedTarget = await loadCatalogCache(primaryTarget.id);
+        if (!cachedTarget || !isValidRiffSoundFont(cachedTarget.data)) {
+          this.setStatus({
+            status: 'loading',
+            activeId: baseEntry.id,
+            name: `正在準備 ${baseEntry.name}...`,
+            isCustom: false,
+            source: 'catalog',
+            progress: { phase: 'fetching', percent: 0 },
+          });
+          await this.tryMountBaseSoundFontIfIdle(catalog);
+        }
       }
 
       for (const candidate of candidates) {
         try {
-          await this.selectServerSoundFont(candidate, { persistPreference: Boolean(savedEntry?.id === candidate.id) });
+          await this.selectServerSoundFont(candidate, {
+            persistPreference: Boolean(savedEntry?.id === candidate.id),
+            catalogHint: catalog,
+          });
           return;
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') return;
           console.warn(`[MuseAudioEngine] 載入 ${candidate.name} 失敗，嘗試下一個備援音色:`, err);
         }
+      }
+
+      // If all non-base candidates failed but base is already mounted, settle cleanly on base
+      if (this.mountedBank) {
+        this.setStatus({
+          status: 'sf2',
+          activeId: this.mountedBank.id,
+          name: this.mountedBank.name,
+          isCustom: this.mountedBank.isCustom,
+          source: this.mountedBank.source,
+        });
+        return;
       }
     }
 
@@ -562,7 +671,13 @@ export class MuseAudioEngine {
         source: 'server-local',
         progress: { phase: 'decoding', percent: 100 },
       });
-      await this.applyBufferToSynth(buf);
+      await this.applyBufferToSynth(buf, {
+        id: 'legacy-default',
+        name: '預設 GM SoundFont',
+        isCustom: false,
+        source: 'server-local',
+        nativeFfxiv: false,
+      });
       if (!this.isLoadCurrent(token)) return;
 
       this.setStatus({
@@ -576,6 +691,7 @@ export class MuseAudioEngine {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       console.warn('[MuseAudioEngine] SF2/SF3 載入失敗，切換為內建 Web Audio 備援合成器:', err);
       this.synth = null;
+      this.mountedBank = null;
       this.setStatus({
         status: 'fallback',
         activeId: null,
@@ -589,12 +705,28 @@ export class MuseAudioEngine {
 
   async selectServerSoundFont(
     entry: SoundFontCatalogEntry,
-    options?: { persistPreference?: boolean }
+    options?: { persistPreference?: boolean; catalogHint?: SoundFontCatalogResponse | null }
   ): Promise<void> {
     await this.ensureContextReady();
     const { token, signal } = this.beginLoadOperation();
-    const prevInfo = this.sfInfo;
     const source: SoundFontSource = entry.tier === 'server-local' ? 'server-local' : 'catalog';
+
+    // If this exact SoundFont is already mounted in the synthesizer (e.g. user clicked
+    // FFXIV Base while MuseScore General was still downloading in the background),
+    // immediately abort the background download and settle on the mounted bank with zero interruption!
+    if (this.mountedBank && this.mountedBank.id === entry.id && this.synth) {
+      if (options?.persistPreference !== false) {
+        writeSavedSoundFontId(entry.id);
+      }
+      this.setStatus({
+        status: 'sf2',
+        activeId: this.mountedBank.id,
+        name: this.mountedBank.name,
+        isCustom: false,
+        source: this.mountedBank.source,
+      });
+      return;
+    }
 
     try {
       // 1. Check browser IndexedDB cache first (instant switching!)
@@ -614,6 +746,15 @@ export class MuseAudioEngine {
         });
         buffer = cached.data;
       } else {
+        // If nothing is mounted yet and target is not the base bank itself, preload the lightweight
+        // FFXIV base SF3 first so the user has instant FFXIV playback during the download.
+        if (!this.mountedBank && entry.id !== BASE_SOUNDFONT_ID) {
+          const cat = options?.catalogHint ?? (await this.fetchServerCatalog());
+          if (!this.isLoadCurrent(token)) return;
+          await this.tryMountBaseSoundFontIfIdle(cat, signal);
+          if (!this.isLoadCurrent(token)) return;
+        }
+
         // 2. If server needs to download this flagship/remote bank first, trigger & poll progress
         let latestEntry = entry;
         if (latestEntry.availability !== 'ready') {
@@ -722,7 +863,13 @@ export class MuseAudioEngine {
         progress: { phase: 'decoding', percent: 100, loadedBytes: buffer.byteLength, totalBytes: buffer.byteLength },
       });
 
-      await this.applyBufferToSynth(buffer);
+      await this.applyBufferToSynth(buffer, {
+        id: entry.id,
+        name: entry.name,
+        isCustom: false,
+        source,
+        nativeFfxiv: Boolean(entry.nativeFfxivMapping ?? isNativeFfxivSoundFont(entry.id)),
+      });
       if (!this.isLoadCurrent(token)) return;
 
       if (options?.persistPreference !== false) {
@@ -742,11 +889,17 @@ export class MuseAudioEngine {
       }
       if (!this.isLoadCurrent(token)) return;
 
-      // Restore previous working state if we already had one loaded
-      if (prevInfo.status === 'sf2') {
+      const errMsg = err instanceof Error ? err.message : '切換 SoundFont 失敗';
+
+      // Restore currently mounted SoundBank (either previous bank or pre-mounted FFXIV base)
+      if (this.mountedBank) {
         this.setStatus({
-          ...prevInfo,
-          error: err instanceof Error ? err.message : '切換 SoundFont 失敗',
+          status: 'sf2',
+          activeId: this.mountedBank.id,
+          name: this.mountedBank.name,
+          isCustom: this.mountedBank.isCustom,
+          source: this.mountedBank.source,
+          error: errMsg,
         });
       } else {
         this.setStatus({
@@ -755,7 +908,7 @@ export class MuseAudioEngine {
           name: '內建 Web Audio 備援合成器',
           isCustom: false,
           source: 'fallback',
-          error: err instanceof Error ? err.message : '載入 SoundFont 失敗',
+          error: errMsg,
         });
       }
       throw err;
@@ -808,7 +961,6 @@ export class MuseAudioEngine {
 
   private async applyCustomBuffer(id: string, name: string, buffer: ArrayBuffer): Promise<void> {
     const { token } = this.beginLoadOperation();
-    const prevInfo = this.sfInfo;
 
     this.setStatus({
       status: 'loading',
@@ -820,7 +972,13 @@ export class MuseAudioEngine {
     });
 
     try {
-      await this.applyBufferToSynth(buffer);
+      await this.applyBufferToSynth(buffer, {
+        id,
+        name,
+        isCustom: true,
+        source: 'user-custom',
+        nativeFfxiv: false,
+      });
       if (!this.isLoadCurrent(token)) return;
       writeSavedSoundFontId(id);
       this.setStatus({
@@ -832,10 +990,15 @@ export class MuseAudioEngine {
       });
     } catch (err) {
       if (!this.isLoadCurrent(token)) return;
-      if (prevInfo.status === 'sf2') {
+      const errMsg = err instanceof Error ? err.message : '套用自訂音色失敗';
+      if (this.mountedBank) {
         this.setStatus({
-          ...prevInfo,
-          error: err instanceof Error ? err.message : '套用自訂音色失敗',
+          status: 'sf2',
+          activeId: this.mountedBank.id,
+          name: this.mountedBank.name,
+          isCustom: this.mountedBank.isCustom,
+          source: this.mountedBank.source,
+          error: errMsg,
         });
       } else {
         this.setStatus({
@@ -844,7 +1007,7 @@ export class MuseAudioEngine {
           name: '內建 Web Audio 備援合成器',
           isCustom: false,
           source: 'fallback',
-          error: err instanceof Error ? err.message : '套用自訂音色失敗',
+          error: errMsg,
         });
       }
       throw err;
@@ -895,13 +1058,15 @@ export class MuseAudioEngine {
     const ch = this.previewChannel;
 
     const sustainParams = getSustainReleaseParams(this.localPreviewSustainRelease, instrumentId);
+    const nativeFfxiv = this.isNativeFfxivActive();
 
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       try {
         const midiCh = this.synth.midiChannels[ch];
-        midiCh?.setDrums(inst.isDrum);
-        if (!inst.isDrum) {
-          this.synth.programChange(ch, inst.gmProgram);
+        const target = resolveInstrumentMidiTarget(instrumentId, { nativeFfxiv });
+        midiCh?.setDrums(target.isDrum);
+        if (!target.isDrum) {
+          this.synth.programChange(ch, target.program);
         }
         this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
         this.synth.controllerChange(ch, 72 as MIDIController, sustainParams.cc72Value);
@@ -925,12 +1090,19 @@ export class MuseAudioEngine {
 
     let steps: PreviewStep[];
     if (inst.isDrum && inst.drumNotes && inst.drumNotes.length > 0) {
-      steps = inst.drumNotes.map((_n, idx) => ({
-        delayMs: idx * 170,
-        durationMs: 140,
-        note: 60 + idx,
-        velocity: idx === 0 ? 108 : 94,
-      }));
+      steps = nativeFfxiv
+        ? [
+            { delayMs: 0, durationMs: 160, note: 54, velocity: 108 },
+            { delayMs: 180, durationMs: 160, note: 62, velocity: 98 },
+            { delayMs: 360, durationMs: 160, note: 69, velocity: 96 },
+            { delayMs: 540, durationMs: 220, note: 75, velocity: 102 },
+          ]
+        : inst.drumNotes.map((_n, idx) => ({
+            delayMs: idx * 170,
+            durationMs: 140,
+            note: 60 + idx,
+            velocity: idx === 0 ? 108 : 94,
+          }));
     } else if (inst.isPowerChord) {
       steps = [
         { delayMs: 0, durationMs: 260, note: 52, velocity: 105 }, // E3
@@ -970,10 +1142,10 @@ export class MuseAudioEngine {
     }
 
     for (const step of steps) {
-      const expanded = expandInstrumentNotes(instrumentId, step.note);
+      const expanded = expandInstrumentNotes(instrumentId, step.note, { nativeFfxiv });
 
       const onTimer = window.setTimeout(() => {
-        if (this.synth && this.sfInfo.status === 'sf2') {
+        if (this.isSynthPlayable() && this.synth) {
           for (const n of expanded) {
             this.synth.noteOn(ch, n, step.velocity);
           }
@@ -985,7 +1157,7 @@ export class MuseAudioEngine {
       }, step.delayMs);
 
       const offTimer = window.setTimeout(() => {
-        if (this.synth && this.sfInfo.status === 'sf2') {
+        if (this.isSynthPlayable() && this.synth) {
           for (const n of expanded) {
             this.synth.noteOff(ch, n);
           }
@@ -1013,20 +1185,21 @@ export class MuseAudioEngine {
     const clampedNote = Math.max(0, Math.min(127, Math.round(midiNote)));
     await this.ensureInitialized();
 
-    const inst = getInstrument(instrumentId);
     if (this.previewChannel === null) {
       this.previewChannel = this.allocateMidiChannel();
     }
     const ch = this.previewChannel;
 
     const sustainParams = getSustainReleaseParams(this.localPreviewSustainRelease, instrumentId);
+    const nativeFfxiv = this.isNativeFfxivActive();
 
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       try {
         const midiCh = this.synth.midiChannels[ch];
-        midiCh?.setDrums(inst.isDrum);
-        if (!inst.isDrum) {
-          this.synth.programChange(ch, inst.gmProgram);
+        const target = resolveInstrumentMidiTarget(instrumentId, { nativeFfxiv });
+        midiCh?.setDrums(target.isDrum);
+        if (!target.isDrum) {
+          this.synth.programChange(ch, target.program);
         }
         this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
         this.synth.controllerChange(ch, 72 as MIDIController, sustainParams.cc72Value);
@@ -1040,8 +1213,8 @@ export class MuseAudioEngine {
       this.fallback.setReleaseMultiplier('__preview', sustainParams.fallbackMultiplier);
     }
 
-    const expanded = expandInstrumentNotes(instrumentId, clampedNote);
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    const expanded = expandInstrumentNotes(instrumentId, clampedNote, { nativeFfxiv });
+    if (this.isSynthPlayable() && this.synth) {
       for (const n of expanded) {
         this.synth.noteOn(ch, n, velocity);
       }
@@ -1052,7 +1225,7 @@ export class MuseAudioEngine {
     }
 
     const offTimer = window.setTimeout(() => {
-      if (this.synth && this.sfInfo.status === 'sf2') {
+      if (this.isSynthPlayable() && this.synth) {
         for (const n of expanded) {
           this.synth.noteOff(ch, n);
         }
@@ -1185,7 +1358,7 @@ export class MuseAudioEngine {
     const expanded = binding.activeNoteExpansions.get(midiNote) ?? [midiNote];
     binding.activeNoteExpansions.delete(midiNote);
 
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       for (const n of expanded) {
         this.synth.noteOff(binding.midiChannel, n);
       }
@@ -1217,11 +1390,13 @@ export class MuseAudioEngine {
 
   private applyInstrumentToChannel(binding: MemberChannelBinding): void {
     if (!this.synth) return;
-    const inst = getInstrument(binding.instrument);
+    const target = resolveInstrumentMidiTarget(binding.instrument, {
+      nativeFfxiv: this.isNativeFfxivActive(),
+    });
     try {
-      this.synth.midiChannels[binding.midiChannel]?.setDrums(inst.isDrum);
-      if (!inst.isDrum) {
-        this.synth.programChange(binding.midiChannel, inst.gmProgram);
+      this.synth.midiChannels[binding.midiChannel]?.setDrums(target.isDrum);
+      if (!target.isDrum) {
+        this.synth.programChange(binding.midiChannel, target.program);
       }
       this.synth.controllerChange(
         binding.midiChannel,
@@ -1333,7 +1508,9 @@ export class MuseAudioEngine {
     if (binding.pendingNoteOffTimers.has(midiNote)) {
       this.sendImmediateNoteOff(memberId, binding, midiNote);
     }
-    const expanded = expandInstrumentNotes(instrument, midiNote);
+    const expanded = expandInstrumentNotes(instrument, midiNote, {
+      nativeFfxiv: this.isNativeFfxivActive(),
+    });
 
     // Track expanded notes for clean noteOff
     binding.activeNoteExpansions.set(midiNote, expanded);
@@ -1342,7 +1519,7 @@ export class MuseAudioEngine {
     const currentLevel = this.activityLevels.get(memberId) ?? 0;
     this.activityLevels.set(memberId, Math.max(currentLevel, Math.min(1, velocity / 127)));
 
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       for (const n of expanded) {
         this.synth.noteOn(binding.midiChannel, n, velocity);
       }
@@ -1392,7 +1569,7 @@ export class MuseAudioEngine {
         }
       }
     }
-    if (this.synth && this.sfInfo.status === 'sf2' && binding) {
+    if (this.isSynthPlayable() && this.synth && binding) {
       this.synth.controllerChange(binding.midiChannel, controller as MIDIController, value);
     }
     if (this.fallback) {
@@ -1407,7 +1584,7 @@ export class MuseAudioEngine {
   pitchBend(memberId: string, normalized: number): void {
     const clamped = Math.max(-1, Math.min(1, normalized));
     const binding = this.bindings.get(memberId);
-    if (this.synth && this.sfInfo.status === 'sf2' && binding) {
+    if (this.isSynthPlayable() && this.synth && binding) {
       const val14 = Math.max(0, Math.min(16383, Math.round((clamped + 1) * 8191.5)));
       try {
         this.synth.pitchWheel(binding.midiChannel, val14);
@@ -1625,7 +1802,7 @@ export class MuseAudioEngine {
     const note = Math.max(0, Math.min(127, Math.round(midiNote)));
     const vel = Math.max(1, Math.min(127, Math.round(velocity)));
 
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       this.synth.noteOn(binding.midiChannel, note, vel);
     } else if (this.fallback) {
       this.fallback.noteOn(`__acc_${trackKey}`, fallbackInstrument, note, vel);
@@ -1636,7 +1813,7 @@ export class MuseAudioEngine {
     const binding = this.accompanimentBindings.get(trackKey);
     if (!binding) return;
     const note = Math.max(0, Math.min(127, Math.round(midiNote)));
-    if (this.synth && this.sfInfo.status === 'sf2') {
+    if (this.isSynthPlayable() && this.synth) {
       this.synth.noteOff(binding.midiChannel, note);
     } else if (this.fallback) {
       this.fallback.noteOff(`__acc_${trackKey}`, note);

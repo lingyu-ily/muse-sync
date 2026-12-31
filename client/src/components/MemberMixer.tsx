@@ -55,7 +55,9 @@ function resolveMemberSoundFontDisplay(
       name: sfInfo.name,
       source: null,
       isSyncedWithHost: false,
-      tooltip: sfInfo.name,
+      tooltip: sfInfo.activePlaybackName
+        ? `${sfInfo.name}（目前以「${sfInfo.activePlaybackName}」持續發聲）`
+        : sfInfo.name,
     };
   }
 

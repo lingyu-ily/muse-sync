@@ -361,6 +361,8 @@ export function SoundFontModal({
   const renderCatalogCard = (entry: SoundFontCatalogEntry) => {
     const isActive = sfInfo.status === 'sf2' && sfInfo.activeId === entry.id;
     const isLoadingThis = sfInfo.status === 'loading' && sfInfo.activeId === entry.id;
+    const isPlayingAsTransition =
+      sfInfo.status === 'loading' && sfInfo.activePlaybackId === entry.id && !isLoadingThis;
     const isCached = cachedIdSet.has(entry.id);
     const cannotDownload =
       !isCached && entry.availability === 'remote' && catalog?.onDemandEnabled === false;
@@ -374,65 +376,75 @@ export function SoundFontModal({
     return (
       <div
         key={entry.id}
-        className={`flex flex-col justify-between rounded-lg border p-3 transition-colors duration-150 ${
+        className={`flex flex-col justify-between rounded-lg border p-3.5 transition-colors duration-150 ${
           isActive
             ? 'border-eorzea-gold bg-eorzea-gold/10 shadow-[0_0_16px_rgba(205,169,92,0.12)]'
             : isLoadingThis
               ? 'border-eorzea-aether/70 bg-eorzea-aether/5'
-              : 'border-eorzea-border bg-eorzea-bg/65 hover:border-eorzea-goldDim/70'
+              : isPlayingAsTransition
+                ? 'border-emerald-400/55 bg-emerald-500/5'
+                : entry.isBase
+                  ? 'border-eorzea-goldDim/60 bg-eorzea-bg/75 hover:border-eorzea-gold'
+                  : 'border-eorzea-border bg-eorzea-bg/65 hover:border-eorzea-goldDim/70'
         }`}
       >
         <div>
-          {/* Title row */}
+          {/* Title & status row */}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <h4 className="truncate text-sm font-semibold text-eorzea-ivory">{entry.name}</h4>
-                {entry.recommended && (
-                  <span className="inline-flex items-center gap-0.5 rounded bg-eorzea-gold/20 px-1.5 py-0.5 text-[10px] font-semibold text-eorzea-goldBright">
-                    <Sparkles className="h-2.5 w-2.5" />
+                {entry.isBase && (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-eorzea-goldBright">
+                    <Sparkles className="h-3 w-3 shrink-0" />
+                    內建基底
+                  </span>
+                )}
+                {entry.recommended && !entry.isBase && (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-eorzea-goldBright">
+                    <Sparkles className="h-3 w-3 shrink-0" />
                     推薦
                   </span>
                 )}
                 {isActive && (
-                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    <Check className="h-2.5 w-2.5" />
+                  <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-emerald-300">
+                    <Check className="h-3 w-3 shrink-0" />
                     使用中
                   </span>
                 )}
+                {isPlayingAsTransition && (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300">
+                    暫時發聲中
+                  </span>
+                )}
               </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-eorzea-muted">{entry.description}</p>
+              <p className="mt-1.5 text-xs leading-relaxed text-eorzea-muted">{entry.description}</p>
             </div>
           </div>
 
-          {/* Tags */}
-          <div className="mt-2 flex flex-wrap gap-1">
-            {entry.tags.map((tag) => (
-              <span
-                key={tag}
-                className="rounded border border-eorzea-border/80 bg-eorzea-surface/80 px-1.5 py-0.5 text-[10px] text-eorzea-ivory/85"
-              >
-                {tag}
-              </span>
-            ))}
-          </div>
+          {/* Plain typographic feature summary */}
+          {entry.tags.length > 0 && (
+            <p className="mt-2 text-[11px] font-medium text-eorzea-ivory/75">
+              {entry.tags.join(' · ')}
+            </p>
+          )}
         </div>
 
         {/* Metadata & Actions */}
-        <div className="mt-3 space-y-2 border-t border-eorzea-border/60 pt-2">
+        <div className="mt-3 space-y-2 border-t border-eorzea-border/60 pt-2.5">
           <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-eorzea-muted">
             <span className="tabular-nums">
               <strong className="font-semibold uppercase text-eorzea-ivory/90">{entry.format}</strong>
               {' · '}
               {formatSoundFontSize(entry.actualSizeBytes ?? entry.sizeBytes)}
-              {entry.uncompressedHintMB ? ` (≈${entry.uncompressedHintMB} MB 採樣)` : ''}
+              {entry.uncompressedHintMB ? ` (約 ${entry.uncompressedHintMB} MB 採樣)` : ''}
             </span>
-            <span className="text-[10px] opacity-80">{entry.license}</span>
+            <span className="text-[11px] opacity-80">{entry.license}</span>
           </div>
 
           {progressPercent !== null && (
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[10px] text-eorzea-aether">
+              <div className="flex items-center justify-between text-[11px] text-eorzea-aether">
                 <span className="truncate">
                   {isLoadingThis ? formatProgressText(sfInfo) : `伺服器下載中 ${progressPercent}%`}
                 </span>
@@ -440,7 +452,7 @@ export function SoundFontModal({
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-eorzea-surface">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-all duration-200"
+                  className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-[width] duration-200"
                   style={{ width: `${Math.max(4, progressPercent)}%` }}
                 />
               </div>
@@ -448,7 +460,7 @@ export function SoundFontModal({
           )}
 
           <div className="flex items-center justify-between gap-2">
-            {/* Availability status badge */}
+            {/* Availability status */}
             <div className="flex items-center gap-1 text-[11px]">
               {isCached ? (
                 <span className="inline-flex items-center gap-1 text-emerald-300">
@@ -458,7 +470,7 @@ export function SoundFontModal({
               ) : entry.availability === 'ready' ? (
                 <span className="inline-flex items-center gap-1 text-eorzea-aether">
                   <HardDrive className="h-3 w-3" />
-                  伺服器就緒
+                  {entry.bundled ? '內建隨附就緒' : '伺服器就緒'}
                 </span>
               ) : cannotDownload ? (
                 <span className="inline-flex items-center gap-1 text-amber-300/80">
@@ -488,7 +500,13 @@ export function SoundFontModal({
               <button
                 type="button"
                 disabled={isActive || isLoadingThis || cannotDownload || isLockedByHost}
-                title={isLockedByHost ? '房主已開啟強制跟隨房主音色模式' : undefined}
+                title={
+                  isLockedByHost
+                    ? '房主已開啟強制跟隨房主音色模式'
+                    : isPlayingAsTransition
+                      ? '中止背景下載並改以此音色為目前使用音色'
+                      : undefined
+                }
                 onClick={() => void handleSelectCatalog(entry)}
                 className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
                   isActive
@@ -512,6 +530,8 @@ export function SoundFontModal({
                     <Lock className="h-3 w-3" />
                     已鎖定
                   </>
+                ) : isPlayingAsTransition ? (
+                  '固定使用此音色'
                 ) : isCached || entry.availability === 'ready' ? (
                   '套用音色'
                 ) : (
@@ -587,7 +607,7 @@ export function SoundFontModal({
 
               <button
                 type="button"
-                disabled={sfInfo.status === 'loading'}
+                disabled={sfInfo.status === 'loading' && !sfInfo.activePlaybackId}
                 onClick={() => void handlePreview()}
                 title="僅在您的裝置上私密試聽目前選擇的樂器，不會傳送給房間其他成員"
                 className={`flex shrink-0 items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
@@ -601,6 +621,12 @@ export function SoundFontModal({
               </button>
             </div>
 
+            {sfInfo.status === 'loading' && sfInfo.activePlaybackName && (
+              <p className="text-[11px] text-emerald-300/90">
+                背景下載期間持續以「{sfInfo.activePlaybackName}」發聲，可直接演奏
+              </p>
+            )}
+
             {sfInfo.status === 'loading' && sfInfo.progress && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] text-eorzea-aether">
@@ -609,7 +635,7 @@ export function SoundFontModal({
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-eorzea-bg">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-all duration-200"
+                    className="h-full rounded-full bg-gradient-to-r from-eorzea-gold to-eorzea-aether transition-[width] duration-200"
                     style={{ width: `${Math.max(4, sfInfo.progress.percent)}%` }}
                   />
                 </div>
