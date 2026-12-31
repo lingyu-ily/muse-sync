@@ -141,6 +141,25 @@ input[type='range'] {
     0 0 0 4px rgba(93, 217, 232, 0.75);
 }
 
+/* Active note highlight in VexFlow StaffView (zero-redraw DOM class toggle) */
+.staff-sheet-dark .staff-note-active [fill]:not([fill='none']),
+.staff-sheet-dark .staff-note-active text {
+  fill: #f0d78c !important;
+}
+
+.staff-sheet-dark .staff-note-active [stroke]:not([stroke='none']) {
+  stroke: #f0d78c !important;
+}
+
+.staff-sheet-parchment .staff-note-active [fill]:not([fill='none']),
+.staff-sheet-parchment .staff-note-active text {
+  fill: #c2410c !important;
+}
+
+.staff-sheet-parchment .staff-note-active [stroke]:not([stroke='none']) {
+  stroke: #c2410c !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

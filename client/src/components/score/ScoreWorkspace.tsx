@@ -258,9 +258,24 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     return followEngineRef.current.getSnapshot(pos, isSyncPlaying);
   }, [getPlayheadMs]);
 
-  // Scheduler loop: 20ms accompaniment tick + 65ms UI/keyboard highlight snapshot
+  // Scheduler loop: 20ms accompaniment tick + 60ms UI/keyboard highlight snapshot (only commits React state when values actually change)
   useEffect(() => {
     let tickCount = 0;
+    let lastPosMs = -1;
+    let lastSnapSig = '';
+
+    const buildSnapSignature = (snap: FollowVisualSnapshot): string => {
+      let guidePart = '';
+      snap.guideNotes.forEach((v, k) => {
+        guidePart += `${k}:${v.hit ? 1 : 0}:${v.folded ? 1 : 0},`;
+      });
+      let fbPart = '';
+      snap.feedbackNotes.forEach((v, k) => {
+        fbPart += `${k}:${v},`;
+      });
+      return `${snap.currentStepIndex}|${snap.totalSteps}|${snap.hitCount}|${snap.missOrWrongCount}|${snap.localStepCompleted ? 1 : 0}|${guidePart}|${fbPart}`;
+    };
+
     const timer = setInterval(() => {
       const pos = getPlayheadMs();
       const isSyncPlaying =
@@ -269,10 +284,18 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
       tickCount++;
       if (tickCount % 3 === 0) {
+        if (Math.abs(pos - lastPosMs) >= 1) {
+          lastPosMs = pos;
+          setDisplayPosMs(pos);
+        }
+
         const snap = followEngineRef.current.getSnapshot(pos, isSyncPlaying);
-        setDisplayPosMs(pos);
-        setFollowSnap(snap);
-        onFollowVisualChange(snap);
+        const sig = buildSnapSignature(snap);
+        if (sig !== lastSnapSig) {
+          lastSnapSig = sig;
+          setFollowSnap(snap);
+          onFollowVisualChange(snap);
+        }
       }
     }, 20);
     return () => clearInterval(timer);
@@ -967,7 +990,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               <StaffView
                 score={activeScore}
                 selectedTrackIds={mySelectedTracks}
-                playheadMs={displayPosMs}
+                getPlayheadMs={getPlayheadMs}
                 ffxivRangeMode={ffxivRangeMode}
                 showNoteNames={showNoteNames}
                 showKeyHints={showKeyHints}

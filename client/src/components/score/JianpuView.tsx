@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import {
   fifthsToKeyLabel,
   findMeasureAtMs,
@@ -9,8 +9,10 @@ import {
 } from '@muse-sync/shared';
 import { getKeyHintForMidiNote, type KeybindingConfig } from '../../input/keyboardMap.js';
 import {
+  indexNotesByMeasure,
   quantizeMeasure,
   resolveStaffMode,
+  type IndexedMeasureNote,
   type QuantizedSlotEvent,
 } from '../../score/notationQuantizer.js';
 
@@ -211,6 +213,7 @@ function JianpuEventToken(props: JianpuEventTokenProps) {
 interface JianpuMeasureBoxProps {
   score: ParsedScore;
   measure: ScoreMeasure;
+  measureNotes: ReadonlyArray<IndexedMeasureNote> | undefined;
   selectedTrackIds: string[];
   isGrand: boolean;
   effectiveFifths: number;
@@ -222,15 +225,16 @@ interface JianpuMeasureBoxProps {
   transpose: number;
   paperTheme: 'dark' | 'parchment';
   isActiveMeasure: boolean;
-  playheadMs: number;
+  activePlayheadMs: number;
   inLoopRange: boolean;
-  onSeek: () => void;
+  onSeekMeasure: (measureNumber: number) => void;
 }
 
-function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
+const JianpuMeasureBox = memo(function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
   const {
     score,
     measure,
+    measureNotes,
     selectedTrackIds,
     isGrand,
     effectiveFifths,
@@ -242,25 +246,43 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
     transpose,
     paperTheme,
     isActiveMeasure,
-    playheadMs,
+    activePlayheadMs,
     inLoopRange,
-    onSeek,
+    onSeekMeasure,
   } = props;
 
   const upperEvents = useMemo(
-    () => quantizeMeasure(score, measure, selectedTrackIds, isGrand ? 1 : 'all', ffxivRangeMode),
-    [score, measure, selectedTrackIds, isGrand, ffxivRangeMode]
+    () =>
+      quantizeMeasure(
+        score,
+        measure,
+        selectedTrackIds,
+        isGrand ? 1 : 'all',
+        ffxivRangeMode,
+        measureNotes ?? []
+      ),
+    [score, measure, selectedTrackIds, isGrand, ffxivRangeMode, measureNotes]
   );
 
   const lowerEvents = useMemo(
-    () => (isGrand ? quantizeMeasure(score, measure, selectedTrackIds, 2, ffxivRangeMode) : []),
-    [score, measure, selectedTrackIds, isGrand, ffxivRangeMode]
+    () =>
+      isGrand
+        ? quantizeMeasure(
+            score,
+            measure,
+            selectedTrackIds,
+            2,
+            ffxivRangeMode,
+            measureNotes ?? []
+          )
+        : [],
+    [score, measure, selectedTrackIds, isGrand, ffxivRangeMode, measureNotes]
   );
 
   return (
     <button
       type="button"
-      onClick={onSeek}
+      onClick={() => onSeekMeasure(measure.number)}
       data-measure={measure.number}
       className={`relative flex flex-col justify-between border-r px-2.5 py-2 text-left transition-colors duration-150 ${
         paperTheme === 'parchment'
@@ -288,7 +310,9 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
         {upperEvents.map((ev, idx) => {
           const isNow =
-            isActiveMeasure && playheadMs >= ev.startMs - 40 && playheadMs <= ev.endMs + 40;
+            isActiveMeasure &&
+            activePlayheadMs >= ev.startMs - 40 &&
+            activePlayheadMs <= ev.endMs + 40;
           return (
             <JianpuEventToken
               key={`u-${idx}`}
@@ -315,7 +339,9 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
         >
           {lowerEvents.map((ev, idx) => {
             const isNow =
-              isActiveMeasure && playheadMs >= ev.startMs - 40 && playheadMs <= ev.endMs + 40;
+              isActiveMeasure &&
+              activePlayheadMs >= ev.startMs - 40 &&
+              activePlayheadMs <= ev.endMs + 40;
             return (
               <JianpuEventToken
                 key={`l-${idx}`}
@@ -335,7 +361,7 @@ function JianpuMeasureBox(props: JianpuMeasureBoxProps) {
       )}
     </button>
   );
-}
+});
 
 export function JianpuView(props: JianpuViewProps) {
   const {
@@ -361,6 +387,11 @@ export function JianpuView(props: JianpuViewProps) {
 
   const isGrand = useMemo(
     () => resolveStaffMode(score, selectedTrackIds).mode === 'grand',
+    [score, selectedTrackIds]
+  );
+
+  const notesByMeasure = useMemo(
+    () => indexNotesByMeasure(score, selectedTrackIds),
     [score, selectedTrackIds]
   );
 
@@ -437,11 +468,14 @@ export function JianpuView(props: JianpuViewProps) {
           const inLoopRange =
             loopEnabled && m.number >= loopStartMeasure && m.number <= loopEndMeasure;
 
+          const isActiveMeasure = m.number === activeMeasure;
+
           return (
             <JianpuMeasureBox
               key={m.number}
               score={score}
               measure={m}
+              measureNotes={notesByMeasure.get(m.number)}
               selectedTrackIds={selectedTrackIds}
               isGrand={isGrand}
               effectiveFifths={effectiveFifths}
@@ -452,10 +486,10 @@ export function JianpuView(props: JianpuViewProps) {
               baseOctave={baseOctave}
               transpose={transpose}
               paperTheme={paperTheme}
-              isActiveMeasure={m.number === activeMeasure}
-              playheadMs={playheadMs}
+              isActiveMeasure={isActiveMeasure}
+              activePlayheadMs={isActiveMeasure ? playheadMs : -1}
               inLoopRange={inLoopRange}
-              onSeek={() => onSeekMeasure(m.number)}
+              onSeekMeasure={onSeekMeasure}
             />
           );
         })}
