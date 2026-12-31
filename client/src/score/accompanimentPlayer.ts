@@ -1,9 +1,11 @@
 import {
+  ScorePlaybackWindowTracker,
   applyRangeLimit,
   expandInstrumentNotes,
   getInstrument,
   type FfxivInstrumentId,
   type ParsedScore,
+  type PlaybackWindowOptions,
   type ScoreNote,
 } from '@muse-sync/shared';
 import { audioEngine } from '../audio/audioEngine.js';
@@ -54,7 +56,7 @@ export class AccompanimentPlayer {
   private allNotes: ScheduledAccNote[] = [];
   private activeNotes = new Map<string, ActiveAccNote>();
   private auditionTimers: number[] = [];
-  private lastPosMs = -1;
+  private readonly tracker = new ScorePlaybackWindowTracker();
   private mode: ScoreAudioMode = 'unselected';
   private volume = 0.65;
 
@@ -65,7 +67,7 @@ export class AccompanimentPlayer {
     audioEngine.setAccompanimentVolume(volume);
     audioEngine.setAccompanimentMuted(mode === 'off');
     if (mode === 'off' || modeChanged) {
-      this.stopAll();
+      this.stopVoices();
     }
   }
 
@@ -73,7 +75,6 @@ export class AccompanimentPlayer {
     const { score, playerSelectedTrackIds, selfInstrument, ffxivRangeMode } = params;
     this.stopAll();
     this.score = score;
-    this.lastPosMs = -1;
     this.unselectedNotes = [];
     this.allNotes = [];
 
@@ -128,18 +129,34 @@ export class AccompanimentPlayer {
    * Called regularly (e.g. from 20ms scheduler) while score is playing in continuous modes
    * ('sync' or 'local_preview').
    */
-  tick(posMs: number, isPlaying: boolean): void {
-    const notes = this.mode === 'all' ? this.allNotes : this.unselectedNotes;
-    if (this.mode === 'off' || !isPlaying || !this.score || notes.length === 0) {
-      if (this.activeNotes.size > 0) this.stopAll();
-      this.lastPosMs = posMs;
+  tick(posMs: number, isPlaying: boolean, options?: PlaybackWindowOptions): void {
+    if (!this.score) {
+      if (this.activeNotes.size > 0) this.stopVoices();
+      this.tracker.reset();
       return;
     }
 
-    // Detect seek or loop jump (> 250ms forward jump or any backward jump)
-    if (this.lastPosMs < 0 || posMs < this.lastPosMs - 5 || posMs - this.lastPosMs > 250) {
-      this.stopAll();
-      this.lastPosMs = Math.max(0, posMs - 12);
+    const step = this.tracker.step(posMs, isPlaying, options);
+
+    if (step.kind === 'inactive') {
+      if (this.activeNotes.size > 0 || step.shouldStopVoices) {
+        this.stopVoices();
+      }
+      return;
+    }
+
+    const notes = this.mode === 'all' ? this.allNotes : this.unselectedNotes;
+    if (this.mode === 'off' || notes.length === 0) {
+      if (this.activeNotes.size > 0) this.stopVoices();
+      return;
+    }
+
+    if (step.kind === 'noop') {
+      return;
+    }
+
+    if (step.jumped) {
+      this.stopVoices();
     }
 
     // Release expired notes
@@ -150,17 +167,19 @@ export class AccompanimentPlayer {
       }
     }
 
-    // Trigger notes entering [lastPosMs, posMs]
-    const winStart = this.lastPosMs;
-    const winEnd = posMs;
+    // Trigger notes entering [winStart, winEnd] on start/jump, or (winStart, winEnd] on steady advance
+    const { winStart, winEnd, includeStart } = step;
 
-    // Binary search first note >= winStart
+    // Binary search first note matching lower bound
     let lo = 0;
     let hi = notes.length - 1;
     let startIdx = notes.length;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (notes[mid].note.startMs >= winStart) {
+      const inRange = includeStart
+        ? notes[mid].note.startMs >= winStart
+        : notes[mid].note.startMs > winStart;
+      if (inRange) {
         startIdx = mid;
         hi = mid - 1;
       } else {
@@ -171,7 +190,7 @@ export class AccompanimentPlayer {
     for (let i = startIdx; i < notes.length; i++) {
       const item = notes[i];
       if (item.note.startMs > winEnd) break;
-      if (item.note.startMs < winStart) continue;
+      if (includeStart ? item.note.startMs < winStart : item.note.startMs <= winStart) continue;
 
       const vel = Math.max(20, Math.round(item.note.velocity * item.velocityScale));
       for (const midi of item.soundingMidis) {
@@ -196,8 +215,6 @@ export class AccompanimentPlayer {
         });
       }
     }
-
-    this.lastPosMs = posMs;
   }
 
   /**
@@ -234,7 +251,7 @@ export class AccompanimentPlayer {
     }
   }
 
-  stopAll(): void {
+  private stopVoices(): void {
     if (this.auditionTimers.length > 0) {
       for (const timer of this.auditionTimers) {
         window.clearTimeout(timer);
@@ -248,5 +265,10 @@ export class AccompanimentPlayer {
       this.activeNotes.clear();
     }
     audioEngine.allAccompanimentNotesOff();
+  }
+
+  stopAll(): void {
+    this.tracker.reset();
+    this.stopVoices();
   }
 }

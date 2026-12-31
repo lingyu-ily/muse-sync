@@ -5,6 +5,7 @@ import {
   findMeasureAtMs,
   getInstrument,
   getLoopBoundsMs,
+  isSyncedScorePlaybackActive,
   type FfxivInstrumentId,
   type JianpuKeyMode,
   type MemberState,
@@ -84,6 +85,7 @@ interface LocalPreviewPlaybackState {
   loopEnabled: boolean;
   loopStartMeasure: number;
   loopEndMeasure: number;
+  seekSeq: number;
 }
 
 function createDefaultLocalPreviewState(totalMeasures = 4): LocalPreviewPlaybackState {
@@ -95,6 +97,7 @@ function createDefaultLocalPreviewState(totalMeasures = 4): LocalPreviewPlayback
     loopEnabled: false,
     loopStartMeasure: 1,
     loopEndMeasure: Math.max(1, Math.min(4, totalMeasures)),
+    seekSeq: 0,
   };
 }
 
@@ -358,6 +361,8 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
     let lastPosMs = -1;
     let prevTickPosMs = -1;
     let lastSnapSig = '';
+    let startedSyncAnchor: number | null = null;
+    let lastLocalSeekSeq = localPreviewRef.current.seekSeq;
 
     const buildSnapSignature = (snap: FollowVisualSnapshot): string => {
       let guidePart = '';
@@ -373,22 +378,35 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
 
     const timer = setInterval(() => {
       const mode = practiceModeRef.current;
-      const pos = getPlayheadMs();
+      const score = scoreRef.current;
+      const serverNow = getServerNow();
+      const pos =
+        mode === 'personal_wait'
+          ? followEngineRef.current.getLocalStepTimeMs()
+          : mode === 'local_preview'
+            ? computeLocalPreviewPositionMs(localPreviewRef.current, score, Date.now())
+            : computeSyncedScorePositionMs(playbackRef.current, score, serverNow);
+
       let isContinuousPlaying =
         (mode === 'sync' && playbackRef.current.isPlaying) ||
         (mode === 'local_preview' && localPreviewRef.current.isPlaying);
+
+      if (mode === 'local_preview' && localPreviewRef.current.seekSeq !== lastLocalSeekSeq) {
+        lastLocalSeekSeq = localPreviewRef.current.seekSeq;
+        accPlayerRef.current.stopAll();
+      }
 
       // Auto-pause local preview cleanly when reaching the end of the score without loop
       if (
         mode === 'local_preview' &&
         localPreviewRef.current.isPlaying &&
         !localPreviewRef.current.loopEnabled &&
-        scoreRef.current &&
-        scoreRef.current.durationMs > 0 &&
-        pos >= scoreRef.current.durationMs
+        score &&
+        score.durationMs > 0 &&
+        pos >= score.durationMs
       ) {
         isContinuousPlaying = false;
-        const endPos = scoreRef.current.durationMs;
+        const endPos = score.durationMs;
         accPlayerRef.current.stopAll();
         setLocalPreview((prev) =>
           prev.isPlaying ? { ...prev, isPlaying: false, positionMs: endPos, anchorLocalTime: Date.now() } : prev
@@ -407,7 +425,46 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
       }
       prevTickPosMs = pos;
 
-      accPlayerRef.current.tick(pos, isContinuousPlaying);
+      // Gate synced accompaniment on anchorServerTime with monotonic latch against small NTP jitter
+      let isAccompanimentPlaying = false;
+      if (mode === 'sync') {
+        const pb = playbackRef.current;
+        if (!pb.isPlaying) {
+          startedSyncAnchor = null;
+        } else {
+          if (startedSyncAnchor !== null && startedSyncAnchor !== pb.anchorServerTime) {
+            startedSyncAnchor = null;
+          }
+          if (startedSyncAnchor === null && isSyncedScorePlaybackActive(pb, serverNow)) {
+            startedSyncAnchor = pb.anchorServerTime;
+          }
+          isAccompanimentPlaying = startedSyncAnchor === pb.anchorServerTime;
+        }
+      } else {
+        startedSyncAnchor = null;
+        isAccompanimentPlaying = mode === 'local_preview' && isContinuousPlaying;
+      }
+
+      const loopBounds =
+        loopActive && score && score.measures.length > 0
+          ? getLoopBoundsMs(
+              score,
+              mode === 'local_preview'
+                ? localPreviewRef.current.loopStartMeasure
+                : playbackRef.current.loopStartMeasure,
+              mode === 'local_preview'
+                ? localPreviewRef.current.loopEndMeasure
+                : playbackRef.current.loopEndMeasure
+            )
+          : null;
+      const anchorPosMs =
+        mode === 'local_preview'
+          ? localPreviewRef.current.positionMs
+          : mode === 'sync'
+            ? playbackRef.current.positionMs
+            : undefined;
+
+      accPlayerRef.current.tick(pos, isAccompanimentPlaying, { anchorPosMs, loopBounds });
 
       tickCount++;
       if (tickCount % 3 === 0) {
@@ -426,7 +483,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
       }
     }, 20);
     return () => clearInterval(timer);
-  }, [getPlayheadMs, onFollowVisualChange]);
+  }, [getServerNow, onFollowVisualChange]);
 
   // Register Note-On callback from RoomPage (MIDI, keyboard, VirtualKeyboard)
   useEffect(() => {
@@ -469,6 +526,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
           ...prev,
           positionMs: clamped,
           anchorLocalTime: Date.now(),
+          seekSeq: prev.seekSeq + 1,
         }));
         followEngineRef.current.clearSyncHitsFrom(clamped);
         setDisplayPosMs(clamped);
@@ -658,6 +716,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
         loopEnabled: scoreState.playback.loopEnabled,
         loopStartMeasure: startM,
         loopEndMeasure: endM,
+        seekSeq: 0,
       });
       setLocalOverrideMode('local_preview');
       setDisplayPosMs(startPos);

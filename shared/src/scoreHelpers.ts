@@ -185,6 +185,159 @@ export function getLoopBoundsMs(
 }
 
 /**
+ * Returns true only when synchronized score playback is actively running AND server clock
+ * has reached the playback anchor (i.e. past the sync lead-in / count-in window).
+ */
+export function isSyncedScorePlaybackActive(
+  playback: RoomScorePlaybackState,
+  serverNow: number
+): boolean {
+  return (
+    playback.mode === 'sync' &&
+    playback.isPlaying &&
+    serverNow >= playback.anchorServerTime
+  );
+}
+
+export interface PlaybackWindowOptions {
+  /** Exact score start position (ms) of the current playback segment (e.g. playback.positionMs). */
+  anchorPosMs?: number;
+  /** Active A-B loop bounds when looping is enabled. */
+  loopBounds?: { startMs: number; endMs: number } | null;
+}
+
+export type PlaybackWindowStep =
+  | { kind: 'inactive'; shouldStopVoices: boolean }
+  | { kind: 'noop' }
+  | {
+      kind: 'advance';
+      winStart: number;
+      winEnd: number;
+      includeStart: boolean;
+      jumped: boolean;
+    };
+
+const PLAYBACK_FORWARD_JUMP_THRESHOLD_MS = 250;
+const PLAYBACK_BACKWARD_JUMP_THRESHOLD_MS = 80;
+const PLAYBACK_FALLBACK_START_TOLERANCE_MS = 25;
+
+/**
+ * Stateful monotonic window tracker for continuous score audio playback.
+ * Guarantees:
+ * - First tick after start/seek/loop-wrap uses an inclusive window `[winStart, winEnd]`
+ *   anchored at the segment/loop start so beat-1 notes (`startMs === 0` or loop start)
+ *   are never missed even at 1.5x speed or timer jitter.
+ * - Subsequent ticks use strictly half-open `(cursorMs, posMs]` windows so notes landing
+ *   at exact tick boundaries or at `startMs === 0` are never double-triggered.
+ * - Small backward clock corrections (<= 80ms, e.g. NTP offset smoothing) are ignored
+ *   without cutting off active voices or retriggering notes.
+ */
+export class ScorePlaybackWindowTracker {
+  private wasPlaying = false;
+  private cursorMs = -1;
+
+  reset(): void {
+    this.wasPlaying = false;
+    this.cursorMs = -1;
+  }
+
+  step(
+    rawPosMs: number,
+    isPlaying: boolean,
+    options?: PlaybackWindowOptions
+  ): PlaybackWindowStep {
+    const posMs = Math.max(0, rawPosMs);
+
+    if (!isPlaying) {
+      const shouldStopVoices = this.wasPlaying;
+      this.wasPlaying = false;
+      this.cursorMs = -1;
+      return { kind: 'inactive', shouldStopVoices };
+    }
+
+    const anchorPosMs = options?.anchorPosMs;
+    const loopBounds = options?.loopBounds ?? null;
+
+    const resolveAnchoredStart = (): number => {
+      if (
+        anchorPosMs !== undefined &&
+        posMs >= anchorPosMs &&
+        posMs - anchorPosMs <= PLAYBACK_FORWARD_JUMP_THRESHOLD_MS
+      ) {
+        return Math.max(0, anchorPosMs);
+      }
+      return Math.max(0, posMs - PLAYBACK_FALLBACK_START_TOLERANCE_MS);
+    };
+
+    // First active tick after pause, stop, seek, or pre-anchor lead-in
+    if (!this.wasPlaying || this.cursorMs < 0) {
+      const winStart = resolveAnchoredStart();
+      this.wasPlaying = true;
+      this.cursorMs = posMs;
+      return {
+        kind: 'advance',
+        winStart,
+        winEnd: posMs,
+        includeStart: true,
+        jumped: true,
+      };
+    }
+
+    // Backward jump (A-B loop wraparound or backward seek beyond NTP jitter tolerance)
+    if (posMs < this.cursorMs - PLAYBACK_BACKWARD_JUMP_THRESHOLD_MS) {
+      let winStart: number;
+      if (
+        loopBounds &&
+        posMs >= loopBounds.startMs &&
+        posMs - loopBounds.startMs <= PLAYBACK_FORWARD_JUMP_THRESHOLD_MS
+      ) {
+        winStart = Math.max(0, loopBounds.startMs);
+      } else {
+        winStart = resolveAnchoredStart();
+      }
+
+      this.cursorMs = posMs;
+      return {
+        kind: 'advance',
+        winStart,
+        winEnd: posMs,
+        includeStart: true,
+        jumped: true,
+      };
+    }
+
+    // Large forward jump (forward seek > 250ms)
+    if (posMs - this.cursorMs > PLAYBACK_FORWARD_JUMP_THRESHOLD_MS) {
+      const winStart = resolveAnchoredStart();
+      this.cursorMs = posMs;
+      return {
+        kind: 'advance',
+        winStart,
+        winEnd: posMs,
+        includeStart: true,
+        jumped: true,
+      };
+    }
+
+    // Stalled timestamp or minor NTP backward jitter (<= 80ms)
+    if (posMs <= this.cursorMs) {
+      return { kind: 'noop' };
+    }
+
+    // Normal continuous advance: strictly half-open (cursorMs, posMs]
+    const winStart = this.cursorMs;
+    this.cursorMs = posMs;
+    return {
+      kind: 'advance',
+      winStart,
+      winEnd: posMs,
+      includeStart: false,
+      jumped: false,
+    };
+  }
+}
+
+/**
  * Computes exact synchronized score playhead time (ms) from RoomScorePlaybackState & NTP serverNow.
  */
 export function computeSyncedScorePositionMs(

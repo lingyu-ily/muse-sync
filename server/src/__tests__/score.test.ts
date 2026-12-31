@@ -3,11 +3,13 @@ import type { Midi as MidiClass } from '@tonejs/midi';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import {
+  ScorePlaybackWindowTracker,
   buildScoreSteps,
   computeSyncedScorePositionMs,
   createDefaultPlaybackState,
   fifthsToKeyLabel,
   gmProgramToFfxivInstrument,
+  isSyncedScorePlaybackActive,
   midiToJianpu,
 } from '@muse-sync/shared';
 import { RoomManager } from '../roomManager.js';
@@ -409,9 +411,95 @@ describe('Score Helpers (Steps, FFXIV Folding, Jianpu, Sync Timeline)', () => {
     expect(computeSyncedScorePositionMs(pb, score, 11_000)).toBe(500);
     // Before anchor (during count-in) stays at start position
     expect(computeSyncedScorePositionMs(pb, score, 9_500)).toBe(0);
+    expect(isSyncedScorePlaybackActive(pb, 9_500)).toBe(false);
+    expect(isSyncedScorePlaybackActive(pb, 9_999)).toBe(false);
+    expect(isSyncedScorePlaybackActive(pb, 10_000)).toBe(true);
+    expect(isSyncedScorePlaybackActive({ ...pb, isPlaying: false }, 10_500)).toBe(false);
+    expect(isSyncedScorePlaybackActive({ ...pb, mode: 'room_wait' }, 10_500)).toBe(false);
     // GM mapping sanity
     expect(gmProgramToFfxivInstrument(46, false)).toBe('harp');
     expect(gmProgramToFfxivInstrument(0, true)).toBe('snare_drum');
+  });
+
+  it('triggers beat-1 notes (startMs=0) exactly once without rapid retriggering or missing on start/loop/jitter', () => {
+    const noteStarts = [0, 0, 500, 1000, 2000];
+    const collectMatches = (
+      step: ReturnType<ScorePlaybackWindowTracker['step']>
+    ): number[] => {
+      if (step.kind !== 'advance') return [];
+      return noteStarts.filter((t) =>
+        step.includeStart
+          ? t >= step.winStart && t <= step.winEnd
+          : t > step.winStart && t <= step.winEnd
+      );
+    };
+
+    const tracker = new ScorePlaybackWindowTracker();
+
+    // 1. Sync lead-in / count-in: gated inactive -> zero triggers even though posMs is 0
+    for (let i = 0; i < 10; i++) {
+      expect(collectMatches(tracker.step(0, false, { anchorPosMs: 0 }))).toEqual([]);
+    }
+
+    // 2. Anchor reached at posMs = 0 -> triggers beat-1 chord once
+    const first = tracker.step(0, true, { anchorPosMs: 0 });
+    expect(first).toEqual({
+      kind: 'advance',
+      winStart: 0,
+      winEnd: 0,
+      includeStart: true,
+      jumped: true,
+    });
+    expect(collectMatches(first)).toEqual([0, 0]);
+
+    // 3. Same-ms stall or next 20ms tick -> beat-1 chord must NOT retrigger
+    expect(tracker.step(0, true, { anchorPosMs: 0 })).toEqual({ kind: 'noop' });
+    const second = tracker.step(20, true, { anchorPosMs: 0 });
+    expect(second).toEqual({
+      kind: 'advance',
+      winStart: 0,
+      winEnd: 20,
+      includeStart: false,
+      jumped: false,
+    });
+    expect(collectMatches(second)).toEqual([]);
+
+    // 4. Mid-song note landing on exact tick boundary (1000ms) triggers once, never twice
+    tracker.reset();
+    expect(collectMatches(tracker.step(980, true, { anchorPosMs: 980 }))).toEqual([]);
+    expect(collectMatches(tracker.step(1000, true, { anchorPosMs: 980 }))).toEqual([1000]);
+    expect(collectMatches(tracker.step(1020, true, { anchorPosMs: 980 }))).toEqual([]);
+
+    // 5. Small NTP backward jitter (-15ms) is a noop (does not cut or retrigger note at 1000ms)
+    expect(tracker.step(1005, true, { anchorPosMs: 980 })).toEqual({ kind: 'noop' });
+    expect(collectMatches(tracker.step(1030, true, { anchorPosMs: 980 }))).toEqual([]);
+
+    // 6. Fast playback (e.g. 1.5x) where first active tick lands at 30ms still captures startMs = 0
+    tracker.reset();
+    const fastStart = tracker.step(30, true, { anchorPosMs: 0 });
+    expect(collectMatches(fastStart)).toEqual([0, 0]);
+    expect(collectMatches(tracker.step(60, true, { anchorPosMs: 0 }))).toEqual([]);
+
+    // 7. A-B loop wraparound from 7990ms -> 18ms captures loop start (0ms) cleanly once
+    tracker.reset();
+    tracker.step(7990, true, { anchorPosMs: 7990, loopBounds: { startMs: 0, endMs: 8000 } });
+    const wrapped = tracker.step(18, true, {
+      anchorPosMs: 0,
+      loopBounds: { startMs: 0, endMs: 8000 },
+    });
+    expect(wrapped).toEqual({
+      kind: 'advance',
+      winStart: 0,
+      winEnd: 18,
+      includeStart: true,
+      jumped: true,
+    });
+    expect(collectMatches(wrapped)).toEqual([0, 0]);
+    expect(
+      collectMatches(
+        tracker.step(38, true, { anchorPosMs: 0, loopBounds: { startMs: 0, endMs: 8000 } })
+      )
+    ).toEqual([]);
   });
 });
 
