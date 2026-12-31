@@ -12,6 +12,7 @@ import {
   type ScoreTimeSignatureEvent,
   type ScoreTrack,
 } from '@muse-sync/shared';
+import { decodeMidiTextBatch, truncateGraphemeSafe } from './textEncoding.js';
 
 const require = createRequire(import.meta.url);
 const { Midi } = require('@tonejs/midi') as { Midi: typeof MidiClass };
@@ -50,8 +51,16 @@ export function parseMidiBuffer(buffer: Buffer, fallbackTitle: string, id: strin
   const midi = new Midi(buffer);
   const ppq = Math.max(24, midi.header.ppq || 480);
 
-  const rawTitle = (midi.header.name || '').trim();
-  const title = rawTitle || fallbackTitle;
+  // Decode header title & all track names jointly from raw Latin-1 bytes before any trimming
+  const extraMetaSamples = (midi.header.meta ?? []).map((m) => m.text || '');
+  const [decodedHeaderName, ...decodedTrackNames] = decodeMidiTextBatch(
+    [midi.header.name || '', ...midi.tracks.map((t) => t.name || '')],
+    extraMetaSamples
+  );
+  const title =
+    decodedHeaderName && decodedHeaderName.toLowerCase() !== 'untitled'
+      ? truncateGraphemeSafe(decodedHeaderName, 80)
+      : fallbackTitle;
 
   // Tempo events
   const tempos: ScoreTempoEvent[] =
@@ -190,10 +199,10 @@ export function parseMidiBuffer(buffer: Buffer, fallbackTitle: string, id: strin
     const hasGrandStaff = isKeyboardLike && maxNote - minNote > 18 && minNote < 58 && maxNote > 62;
 
     const trackId = `track-${tracks.length}`;
-    const cleanedName = (rawTrack.name || '').replace(/[\0\r\n]+/g, '').trim();
+    const cleanedName = decodedTrackNames[i] ?? '';
     const displayName =
       cleanedName && cleanedName.toLowerCase() !== 'untitled'
-        ? cleanedName.slice(0, 40)
+        ? truncateGraphemeSafe(cleanedName, 40)
         : `${instInfo.nameZh} #${tracks.length + 1}`;
 
     const notes: ScoreNote[] = rawTrack.notes

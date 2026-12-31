@@ -63,6 +63,7 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
     try {
       const form = new FormData();
       form.append('file', file);
+      form.append('originalName', file.name);
       form.append('memberId', selfId);
 
       const resp = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/scores`, {

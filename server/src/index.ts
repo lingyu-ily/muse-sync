@@ -11,6 +11,11 @@ import { RoomManager } from './roomManager.js';
 import { parseMidiBuffer } from './score/midiParser.js';
 import { parseMusicXmlBuffer } from './score/musicXmlParser.js';
 import { omrService } from './score/omrService.js';
+import {
+  cleanScoreLabel,
+  decodeOriginalFilename,
+  truncateGraphemeSafe,
+} from './score/textEncoding.js';
 import { SoundFontManager } from './soundfontManager.js';
 import { attachWebSocketHandler } from './wsHandler.js';
 
@@ -131,6 +136,7 @@ app.get('/api/rooms/:code', (req, res) => {
 
 const scoreUpload = multer({
   storage: multer.memoryStorage(),
+  defParamCharset: 'utf8',
   limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB max (PDFs); MIDI/MusicXML checked below
 });
 
@@ -143,15 +149,14 @@ function detectScoreFormat(filename: string): ScoreSourceFormat | null {
   return null;
 }
 
-function decodeOriginalFilename(rawName: string): string {
-  // Multer decodes multipart headers as latin1; recover UTF-8 filenames (e.g. Traditional Chinese titles)
-  try {
-    const recovered = Buffer.from(rawName, 'latin1').toString('utf8');
-    if (recovered && !recovered.includes('\uFFFD')) return recovered;
-  } catch {
-    // ignore
+function resolveUploadedFilename(reqBodyOriginalName: unknown, multerOriginalName?: string): string {
+  if (typeof reqBodyOriginalName === 'string' && reqBodyOriginalName.trim().length > 0) {
+    const candidate = path.basename(decodeOriginalFilename(reqBodyOriginalName.trim()));
+    if (candidate && detectScoreFormat(candidate)) {
+      return candidate;
+    }
   }
-  return rawName;
+  return path.basename(decodeOriginalFilename(multerOriginalName || 'untitled'));
 }
 
 app.post('/api/rooms/:code/scores', (req, res) => {
@@ -183,7 +188,7 @@ app.post('/api/rooms/:code/scores', (req, res) => {
       return;
     }
 
-    const decodedName = decodeOriginalFilename(file.originalname || 'untitled');
+    const decodedName = resolveUploadedFilename(req.body?.originalName, file.originalname);
     const format = detectScoreFormat(decodedName);
     if (!format) {
       res.status(400).json({
@@ -199,7 +204,8 @@ app.post('/api/rooms/:code/scores', (req, res) => {
     }
 
     const scoreId = crypto.randomUUID();
-    const baseTitle = path.basename(decodedName, path.extname(decodedName)).slice(0, 60) || '未命名樂譜';
+    const rawBaseTitle = cleanScoreLabel(path.basename(decodedName, path.extname(decodedName)));
+    const baseTitle = truncateGraphemeSafe(rawBaseTitle, 60) || '未命名樂譜';
 
     if (format === 'pdf') {
       const omrStatus = omrService.getStatus();

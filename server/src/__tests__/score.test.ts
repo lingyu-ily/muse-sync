@@ -13,9 +13,95 @@ import {
 import { RoomManager } from '../roomManager.js';
 import { parseMidiBuffer } from '../score/midiParser.js';
 import { parseMusicXmlBuffer } from '../score/musicXmlParser.js';
+import { decodeOriginalFilename } from '../score/textEncoding.js';
 
 const require = createRequire(import.meta.url);
 const { Midi } = require('@tonejs/midi') as { Midi: typeof MidiClass };
+const { writeMidi } = require('midi-file') as {
+  writeMidi: (data: {
+    header: { format: number; numTracks: number; ticksPerBeat: number };
+    tracks: Array<Array<Record<string, unknown>>>;
+  }) => number[];
+};
+
+function bytesToRawMidiString(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('latin1');
+}
+
+function makeRawEncodedMidiBuffer(
+  titleBytes: Uint8Array | null,
+  trackSpecs: Array<{ nameBytes: Uint8Array; program?: number; note?: number }>
+): Buffer {
+  const metaTrack: Array<Record<string, unknown>> = [];
+  if (titleBytes) {
+    metaTrack.push({
+      deltaTime: 0,
+      meta: true,
+      type: 'trackName',
+      text: bytesToRawMidiString(titleBytes),
+    });
+  }
+  metaTrack.push(
+    { deltaTime: 0, meta: true, type: 'setTempo', microsecondsPerBeat: 500_000 },
+    { deltaTime: 0, meta: true, type: 'endOfTrack' }
+  );
+
+  const noteTracks = trackSpecs.map((spec, idx) => [
+    {
+      deltaTime: 0,
+      meta: true,
+      type: 'trackName',
+      text: bytesToRawMidiString(spec.nameBytes),
+    },
+    {
+      deltaTime: 0,
+      channel: idx % 9,
+      type: 'programChange',
+      programNumber: spec.program ?? 0,
+    },
+    {
+      deltaTime: 0,
+      channel: idx % 9,
+      type: 'noteOn',
+      noteNumber: spec.note ?? 60 + idx * 2,
+      velocity: 96,
+    },
+    {
+      deltaTime: 480,
+      channel: idx % 9,
+      type: 'noteOff',
+      noteNumber: spec.note ?? 60 + idx * 2,
+      velocity: 0,
+    },
+    { deltaTime: 0, meta: true, type: 'endOfTrack' },
+  ]);
+
+  const rawBytes = writeMidi({
+    header: { format: 1, numTracks: 1 + noteTracks.length, ticksPerBeat: 480 },
+    tracks: [metaTrack, ...noteTracks],
+  });
+  return Buffer.from(rawBytes);
+}
+
+function makeEncodedMusicXml(
+  encodingDecl: string,
+  titleBytes: Uint8Array,
+  partNameBytes: Uint8Array
+): Buffer {
+  const head = Buffer.from(
+    `<?xml version="1.0" encoding="${encodingDecl}"?>\n<score-partwise version="4.0"><work><work-title>`,
+    'ascii'
+  );
+  const mid = Buffer.from(
+    `</work-title></work><part-list><score-part id="P1"><part-name>`,
+    'ascii'
+  );
+  const tail = Buffer.from(
+    `</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note></measure></part></score-partwise>`,
+    'ascii'
+  );
+  return Buffer.concat([head, Buffer.from(titleBytes), mid, Buffer.from(partNameBytes), tail]);
+}
 
 function makeSampleMidiBuffer(): Buffer {
   const midi = new Midi();
@@ -132,6 +218,144 @@ describe('Score Parsers (MIDI & MusicXML/MXL)', () => {
     const mxlScore = parseMusicXmlBuffer(Buffer.from(mxlBytes), true, 'Fallback', 'mxl-1');
     expect(mxlScore.title).toBe('Crystal Theme');
     expect(mxlScore.tracks[0].notes).toHaveLength(4);
+  });
+
+  it('decodes uploaded Chinese filenames safely without truncating already-decoded Unicode', () => {
+    // Classic Multer latin1-decoded UTF-8 bytes
+    const latin1Wrapped = Buffer.from('夢中的婚禮.mid', 'utf8').toString('latin1');
+    expect(decodeOriginalFilename(latin1Wrapped)).toBe('夢中的婚禮.mid');
+
+    // Already valid Unicode (e.g. RFC 5987 filename* or defParamCharset: 'utf8') — must NOT truncate "中國"
+    expect(decodeOriginalFilename('中國.mid')).toBe('中國.mid');
+    expect(decodeOriginalFilename('中文測試樂譜.musicxml')).toBe('中文測試樂譜.musicxml');
+
+    // macOS NFD decomposed filename normalizes to NFC
+    expect(decodeOriginalFilename('ヒ\u309aアノ_e\u0301tude.mid')).toBe('ピアノ_étude.mid');
+  });
+
+  it('decodes UTF-8 Chinese MIDI titles and track names including trailing 0xA0 UTF-8 bytes', () => {
+    // Note: UTF-8 for "你" is E4 BD A0 and "綠" is E7 B6 A0 — trimming before decoding would corrupt them
+    const buf = makeRawEncodedMidiBuffer(Buffer.from('夢中的婚禮 給你的綠', 'utf8'), [
+      { nameBytes: Buffer.from('鋼琴主旋律 給你', 'utf8'), program: 0 },
+      { nameBytes: Buffer.from('長笛副旋律 綠', 'utf8'), program: 73 },
+      { nameBytes: Buffer.from('豎琴伴奏', 'utf8'), program: 46 },
+    ]);
+
+    const score = parseMidiBuffer(buf, '預設名稱', 'midi-utf8');
+    expect(score.title).toBe('夢中的婚禮 給你的綠');
+    expect(score.tracks.map((t) => t.name)).toEqual(['鋼琴主旋律 給你', '長笛副旋律 綠', '豎琴伴奏']);
+  });
+
+  it('decodes Big5 Traditional Chinese MIDI titles and multi-track names accurately', () => {
+    const buf = makeRawEncodedMidiBuffer(
+      Uint8Array.from([0xb9, 0xda, 0xa4, 0xa4, 0xaa, 0xba, 0xb1, 0x42, 0xc2, 0xa7]), // 夢中的婚禮
+      [
+        { nameBytes: Uint8Array.from([0xbf, 0xfb, 0xb5, 0x5e]), program: 0 }, // 鋼琴
+        { nameBytes: Uint8Array.from([0xaa, 0xf8, 0xb2, 0xc3]), program: 73 }, // 長笛
+        { nameBytes: Uint8Array.from([0xa5, 0x44, 0xb1, 0xdb, 0xab, 0xdf]), program: 40 }, // 主旋律
+      ]
+    );
+
+    const score = parseMidiBuffer(buf, '預設名稱', 'midi-big5');
+    expect(score.title).toBe('夢中的婚禮');
+    expect(score.tracks.map((t) => t.name)).toEqual(['鋼琴', '長笛', '主旋律']);
+  });
+
+  it('decodes GBK/GB18030 Simplified Chinese MIDI titles and track names (including 2-byte UTF-8 collision bytes)', () => {
+    const buf = makeRawEncodedMidiBuffer(
+      Uint8Array.from([0xc3, 0xce, 0xd6, 0xd0, 0xb5, 0xc4, 0xbb, 0xe9, 0xc0, 0xf1]), // 梦中的婚礼
+      [
+        { nameBytes: Uint8Array.from([0xb8, 0xd6, 0xc7, 0xd9]), program: 0 }, // 钢琴
+        { nameBytes: Uint8Array.from([0xd3, 0xd2, 0xca, 0xd6]), program: 0 }, // 右手
+        { nameBytes: Uint8Array.from([0xd7, 0xf3, 0xca, 0xd6]), program: 0 }, // 左手
+        { nameBytes: Uint8Array.from([0xd1, 0xa9, 0xd2, 0xb9]), program: 46 }, // 雪夜 (D1 A9 D2 B9 collides with UTF-8 Cyrillic!)
+      ]
+    );
+
+    const score = parseMidiBuffer(buf, '預設名稱', 'midi-gbk');
+    expect(score.title).toBe('梦中的婚礼');
+    expect(score.tracks.map((t) => t.name)).toEqual(['钢琴', '右手', '左手', '雪夜']);
+  });
+
+  it('decodes Shift_JIS Japanese and Windows-1252 Western MIDI metadata and preserves Chinese fallbackTitle', () => {
+    const sjisBuf = makeRawEncodedMidiBuffer(
+      Uint8Array.from([0x90, 0xe7, 0x96, 0x7b, 0x8d, 0xf7]), // 千本桜
+      [
+        { nameBytes: Uint8Array.from([0x83, 0x73, 0x83, 0x41, 0x83, 0x6d]), program: 0 }, // ピアノ
+        { nameBytes: Uint8Array.from([0x83, 0x74, 0x83, 0x8b, 0x81, 0x5b, 0x83, 0x67]), program: 73 }, // フルート
+      ]
+    );
+    const sjisScore = parseMidiBuffer(sjisBuf, '預設名稱', 'midi-sjis');
+    expect(sjisScore.title).toBe('千本桜');
+    expect(sjisScore.tracks.map((t) => t.name)).toEqual(['ピアノ', 'フルート']);
+
+    const win1252Buf = makeRawEncodedMidiBuffer(
+      Uint8Array.from([0x46, 0xfc, 0x72, 0x20, 0x45, 0x6c, 0x69, 0x73, 0x65]), // Für Elise
+      [{ nameBytes: Uint8Array.from([0x43, 0x61, 0x66, 0xe9]), program: 0 }] // Café
+    );
+    const winScore = parseMidiBuffer(win1252Buf, 'Fallback', 'midi-win1252');
+    expect(winScore.title).toBe('Für Elise');
+    expect(winScore.tracks[0].name).toBe('Café');
+
+    // Empty header name falls back to Chinese uploaded filename
+    const noTitleBuf = makeRawEncodedMidiBuffer(null, [
+      { nameBytes: Buffer.from('主旋律', 'utf8'), program: 0 },
+    ]);
+    const fallbackScore = parseMidiBuffer(noTitleBuf, '晴天', 'midi-fallback');
+    expect(fallbackScore.title).toBe('晴天');
+    expect(fallbackScore.tracks[0].name).toBe('主旋律');
+  });
+
+  it('decodes Chinese MusicXML/MXL across UTF-16LE, Big5, GBK, XML numeric entities, and PDF OMR fallback title', () => {
+    // 1. UTF-16LE with BOM inside .mxl with URL-encoded Chinese full-path
+    const utf16XmlStr = SAMPLE_MUSICXML.replace('Crystal Theme', '夢中的婚禮').replace('Harp', '豎琴主奏');
+    const utf16LeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16XmlStr, 'utf16le')]);
+    const mxlUtf16 = zipSync({
+      'META-INF/container.xml': strToU8(
+        '<container><rootfiles><rootfile full-path="%E5%A4%A2%E4%B8%AD%E7%9A%84%E5%A9%9A%E7%A6%AE.musicxml"/></rootfiles></container>'
+      ),
+      '夢中的婚禮.musicxml': new Uint8Array(utf16LeBuf),
+    });
+    const mxlScore = parseMusicXmlBuffer(Buffer.from(mxlUtf16), true, '預設', 'mxl-utf16');
+    expect(mxlScore.title).toBe('夢中的婚禮');
+    expect(mxlScore.tracks[0].name).toBe('豎琴主奏');
+
+    // 2. Declared Big5 XML
+    const big5Xml = makeEncodedMusicXml(
+      'Big5',
+      Uint8Array.from([0xb9, 0xda, 0xa4, 0xa4, 0xaa, 0xba, 0xb1, 0x42, 0xc2, 0xa7]), // 夢中的婚禮
+      Uint8Array.from([0xbf, 0xfb, 0xb5, 0x5e]) // 鋼琴
+    );
+    const big5Score = parseMusicXmlBuffer(big5Xml, false, '預設', 'xml-big5');
+    expect(big5Score.title).toBe('夢中的婚禮');
+    expect(big5Score.tracks[0].name).toBe('鋼琴');
+
+    // 3. Declared GBK XML
+    const gbkXml = makeEncodedMusicXml(
+      'GBK',
+      Uint8Array.from([0xc3, 0xce, 0xd6, 0xd0, 0xb5, 0xc4, 0xbb, 0xe9, 0xc0, 0xf1]), // 梦中的婚礼
+      Uint8Array.from([0xb8, 0xd6, 0xc7, 0xd9]) // 钢琴
+    );
+    const gbkScore = parseMusicXmlBuffer(gbkXml, false, '預設', 'xml-gbk');
+    expect(gbkScore.title).toBe('梦中的婚礼');
+    expect(gbkScore.tracks[0].name).toBe('钢琴');
+
+    // 4. XML numeric character references (&#x5922; / &#20013;)
+    const entityXml = SAMPLE_MUSICXML.replace(
+      'Crystal Theme',
+      '&#x5922;&#20013;&#30340;&#23130;&#31150;'
+    ).replace('Harp', '&#x92FC;&#x7434;');
+    const entityScore = parseMusicXmlBuffer(Buffer.from(entityXml, 'utf8'), false, '預設', 'xml-ent');
+    expect(entityScore.title).toBe('夢中的婚禮');
+    expect(entityScore.tracks[0].name).toBe('鋼琴');
+
+    // 5. PDF OMR exported <movement-title>input</movement-title> preserves Chinese uploaded filename
+    const omrXml = SAMPLE_MUSICXML.replace(
+      '<work><work-title>Crystal Theme</work-title></work>',
+      '<movement-title>input</movement-title>'
+    );
+    const omrScore = parseMusicXmlBuffer(Buffer.from(omrXml, 'utf8'), false, '夜曲中文譜', 'pdf-omr', 'pdf');
+    expect(omrScore.title).toBe('夜曲中文譜');
   });
 });
 

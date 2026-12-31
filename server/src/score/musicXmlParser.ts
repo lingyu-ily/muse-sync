@@ -1,5 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
-import { strFromU8, unzipSync } from 'fflate';
+import { unzipSync } from 'fflate';
 import {
   SCORE_TRACK_COLORS,
   gmProgramToFfxivInstrument,
@@ -11,6 +11,12 @@ import {
   type ScoreTimeSignatureEvent,
   type ScoreTrack,
 } from '@muse-sync/shared';
+import {
+  cleanScoreLabel,
+  decodeOriginalFilename,
+  decodeXmlBuffer,
+  truncateGraphemeSafe,
+} from './textEncoding.js';
 
 const STANDARD_PPQ = 480;
 
@@ -68,28 +74,65 @@ function getAttr(node: OrderedNode | undefined, attr: string): string | undefine
   return node?.[':@']?.[`@_${attr}`];
 }
 
-function extractXmlFromMxl(buffer: Buffer): string {
+function decodeXmlAttributeEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function normalizeZipPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.?\//, '').normalize('NFC');
+}
+
+function extractXmlFromMxl(buffer: Buffer): Uint8Array {
   const files = unzipSync(new Uint8Array(buffer));
   const containerBytes = files['META-INF/container.xml'];
   let rootPath: string | null = null;
 
   if (containerBytes) {
-    const containerXml = strFromU8(containerBytes);
+    const containerXml = decodeXmlBuffer(containerBytes);
     const match = containerXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
     if (match && match[1]) {
-      rootPath = match[1];
+      rootPath = decodeXmlAttributeEntities(match[1].trim());
     }
   }
 
-  if (rootPath && files[rootPath]) {
-    return strFromU8(files[rootPath]);
+  if (rootPath) {
+    if (files[rootPath]) {
+      return files[rootPath];
+    }
+    const candidates = new Set<string>([normalizeZipPath(rootPath)]);
+    try {
+      candidates.add(normalizeZipPath(decodeURIComponent(rootPath)));
+    } catch {
+      // ignore malformed percent-encoding
+    }
+    for (const [name, bytes] of Object.entries(files)) {
+      if (
+        candidates.has(normalizeZipPath(name)) ||
+        candidates.has(normalizeZipPath(decodeOriginalFilename(name)))
+      ) {
+        return bytes;
+      }
+    }
   }
 
   // Fallback: pick first .musicxml or .xml outside META-INF
   for (const [name, bytes] of Object.entries(files)) {
     const lower = name.toLowerCase();
     if (!lower.startsWith('meta-inf/') && (lower.endsWith('.musicxml') || lower.endsWith('.xml'))) {
-      return strFromU8(bytes);
+      return bytes;
     }
   }
 
@@ -137,7 +180,10 @@ export function parseMusicXmlBuffer(
   id: string,
   sourceFormat: 'musicxml' | 'mxl' | 'pdf' = isMxl ? 'mxl' : 'musicxml'
 ): ParsedScore {
-  const xmlText = isMxl ? extractXmlFromMxl(buffer) : buffer.toString('utf8');
+  const xmlBytes = isMxl
+    ? extractXmlFromMxl(buffer)
+    : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const xmlText = decodeXmlBuffer(xmlBytes);
 
   const parser = new XMLParser({
     ignoreAttributes: false,
@@ -145,6 +191,7 @@ export function parseMusicXmlBuffer(
     preserveOrder: true,
     trimValues: true,
     parseTagValue: false,
+    htmlEntities: true,
   });
 
   const parsed = parser.parse(xmlText) as OrderedNode[];
@@ -158,10 +205,15 @@ export function parseMusicXmlBuffer(
   // Extract title from <work><work-title> or <movement-title>
   let title = fallbackTitle;
   const workNode = findChild(rootChildren, 'work');
-  const workTitle = workNode ? getText(findChild(getChildren(workNode, 'work'), 'work-title')) : '';
-  const movementTitle = getText(findChild(rootChildren, 'movement-title'));
-  if (workTitle) title = workTitle;
-  else if (movementTitle) title = movementTitle;
+  const workTitle = cleanScoreLabel(
+    workNode ? getText(findChild(getChildren(workNode, 'work'), 'work-title')) : ''
+  );
+  const movementTitle = cleanScoreLabel(getText(findChild(rootChildren, 'movement-title')));
+  const extractedTitle = workTitle || movementTitle;
+  const isAudiverisTempName = sourceFormat === 'pdf' && extractedTitle.toLowerCase() === 'input';
+  if (extractedTitle && !isAudiverisTempName && extractedTitle.toLowerCase() !== 'untitled') {
+    title = truncateGraphemeSafe(extractedTitle, 80);
+  }
 
   // Parse <part-list> metadata
   const partMeta = new Map<string, { name: string; gmProgram: number; channel: number; isDrum: boolean }>();
@@ -170,7 +222,10 @@ export function parseMusicXmlBuffer(
     for (const sp of findAllChildren(getChildren(partListNode, 'part-list'), 'score-part')) {
       const partId = getAttr(sp, 'id') ?? `P${partMeta.size + 1}`;
       const spChildren = getChildren(sp, 'score-part');
-      const name = getText(findChild(spChildren, 'part-name')) || `聲部 ${partMeta.size + 1}`;
+      const rawPartName = cleanScoreLabel(getText(findChild(spChildren, 'part-name')));
+      const name = rawPartName
+        ? truncateGraphemeSafe(rawPartName, 40)
+        : `聲部 ${partMeta.size + 1}`;
       let gmProgram = 0;
       let channel = partMeta.size;
       let isDrum = false;
