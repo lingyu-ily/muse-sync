@@ -29,7 +29,6 @@ import {
   Copy,
   FileAudio,
   FileMusic,
-  Keyboard,
   Loader2,
   Lock,
   LogOut,
@@ -1649,17 +1648,6 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             ) : null}
           </div>
 
-          {/* Keybinding Settings Trigger */}
-          <button
-            type="button"
-            onClick={() => setKeybindingModalOpen(true)}
-            title="自訂電腦鍵盤音符鍵位、功能快捷鍵與匯出／匯入設定"
-            className="flex items-center gap-1.5 rounded border border-eorzea-border bg-eorzea-bg/60 px-2.5 py-1 text-eorzea-ivory transition-colors duration-150 hover:border-eorzea-gold hover:text-eorzea-goldBright"
-          >
-            <Keyboard className="h-3.5 w-3.5 shrink-0 text-eorzea-gold" />
-            <span className="hidden text-[11px] font-medium md:inline">按鍵設定</span>
-          </button>
-
           {/* Local Ensemble Recording */}
           <div className="flex items-center gap-1 rounded border border-eorzea-border bg-eorzea-bg/60 px-1.5 py-0.5">
             <select
@@ -2053,6 +2041,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         baseOctave={baseOctave}
         transpose={transpose}
         disabled={isListener}
+        onOpenKeybindingModal={() => setKeybindingModalOpen(true)}
         onNoteOn={triggerLocalNoteOn}
         onNoteOff={triggerLocalNoteOff}
       />

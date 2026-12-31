@@ -6,7 +6,7 @@ import {
   resolveVelocity,
   type VelocityConfig,
 } from '@muse-sync/shared';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Keyboard } from 'lucide-react';
 import { getKeyHintForMidiNote, type KeybindingConfig } from '../input/keyboardMap.js';
 import type { KeyGuideInfo } from '../score/followEngine.js';
 import { computeKeyLayout } from '../score/keyboardGeometry.js';
@@ -28,6 +28,7 @@ interface VirtualKeyboardProps {
   baseOctave: number;
   transpose: number;
   disabled?: boolean;
+  onOpenKeybindingModal?: () => void;
   onNoteOn: (note: number, velocity: number) => void;
   onNoteOff: (note: number) => void;
 }
@@ -47,6 +48,7 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
     baseOctave,
     transpose,
     disabled,
+    onOpenKeybindingModal,
     onNoteOn,
     onNoteOff,
   } = props;
@@ -133,8 +135,20 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
           </span>
         </div>
 
-        {!collapsed && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2">
+          {onOpenKeybindingModal && (
+            <button
+              type="button"
+              onClick={onOpenKeybindingModal}
+              title="自訂電腦鍵盤音符鍵位、功能快捷鍵與匯出／匯入設定"
+              className="flex items-center gap-1.5 rounded border border-eorzea-gold/50 bg-eorzea-gold/10 px-2.5 py-1 text-[11px] font-medium text-eorzea-goldBright transition-colors duration-150 hover:border-eorzea-gold hover:bg-eorzea-gold/20"
+            >
+              <Keyboard className="h-3.5 w-3.5 shrink-0" />
+              <span>按鍵設定</span>
+            </button>
+          )}
+
+          {!collapsed && (
             <div className="grid grid-cols-2 rounded border border-eorzea-border bg-eorzea-bg/60 p-0.5 text-[11px]">
               <button
                 type="button"
@@ -155,8 +169,8 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
                 88 鍵全音域
               </button>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {!collapsed && (
