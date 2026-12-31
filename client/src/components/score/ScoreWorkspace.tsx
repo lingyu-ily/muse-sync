@@ -41,6 +41,7 @@ import {
   type FollowVisualSnapshot,
   type PracticeMode,
 } from '../../score/followEngine.js';
+import { JIANPU_DENSITY_SPECS, type JianpuDensity } from '../../score/jianpuLayout.js';
 import { JianpuView } from './JianpuView.js';
 import { ScoreQueueDrawer } from './ScoreQueueDrawer.js';
 import { StaffView } from './StaffView.js';
@@ -202,6 +203,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   const [showKeyHints, setShowKeyHints] = useState(true);
   const [jianpuKeyMode, setJianpuKeyMode] = useState<JianpuKeyMode>('fixed');
   const [manualKeyFifths, setManualKeyFifths] = useState<number | null>(null);
+  const [jianpuDensity, setJianpuDensity] = useState<JianpuDensity>('comfortable');
   const [paperTheme, setPaperTheme] = useState<'dark' | 'parchment'>('dark');
   const [queueOpen, setQueueOpen] = useState(false);
   const [tracksExpanded, setTracksExpanded] = useState(true);
@@ -1459,6 +1461,29 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
                       ))}
                     </select>
                   )}
+                  <div
+                    role="radiogroup"
+                    aria-label="簡譜字級與密度"
+                    title="調整簡譜字級與每行密度"
+                    className="inline-flex rounded border border-eorzea-border bg-eorzea-surface p-0.5"
+                  >
+                    {(['compact', 'comfortable', 'large'] as const).map((level) => (
+                      <button
+                        key={level}
+                        type="button"
+                        role="radio"
+                        aria-checked={jianpuDensity === level}
+                        onClick={() => setJianpuDensity(level)}
+                        className={`rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                          jianpuDensity === level
+                            ? 'bg-eorzea-gold/25 text-eorzea-goldBright'
+                            : 'text-eorzea-muted hover:text-eorzea-ivory'
+                        }`}
+                      >
+                        {JIANPU_DENSITY_SPECS[level].label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -1685,10 +1710,11 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               <JianpuView
                 score={activeScore}
                 selectedTrackIds={mySelectedTracks}
-                playheadMs={displayPosMs}
+                getPlayheadMs={getPlayheadMs}
                 ffxivRangeMode={ffxivRangeMode}
                 jianpuKeyMode={jianpuKeyMode}
                 manualKeyFifths={manualKeyFifths}
+                density={jianpuDensity}
                 showKeyHints={showKeyHints}
                 keybindings={keybindings}
                 baseOctave={baseOctave}
