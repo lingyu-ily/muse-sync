@@ -3,6 +3,7 @@ import type { WebSocket, WebSocketServer } from 'ws';
 import {
   isValidInstrumentId,
   type ClientMessage,
+  type MemberSoundFontSource,
   type ServerMessage,
 } from '@muse-sync/shared';
 import type { RoomManager } from './roomManager.js';
@@ -77,6 +78,49 @@ export function attachWebSocketHandler(
       soundfontId: item.id,
       soundfontName: item.name,
       source: item.tier === 'server-local' ? 'server-local' : 'catalog',
+    };
+  };
+
+  const normalizeMemberSoundFontPayload = (
+    soundfontId: string | null | undefined,
+    soundfontName: string | null | undefined,
+    source: MemberSoundFontSource | null | undefined
+  ): {
+    soundfontId: string | null;
+    soundfontName: string | null;
+    soundfontSource: MemberSoundFontSource | null;
+  } => {
+    if (!source) {
+      return { soundfontId: null, soundfontName: null, soundfontSource: null };
+    }
+    if (source === 'fallback') {
+      return {
+        soundfontId: null,
+        soundfontName: soundfontName ?? '內建 Web Audio 備援合成器',
+        soundfontSource: 'fallback',
+      };
+    }
+    if (source === 'user-custom') {
+      return {
+        soundfontId: soundfontId ?? null,
+        soundfontName: soundfontName ?? soundfontId ?? null,
+        soundfontSource: 'user-custom',
+      };
+    }
+    if (soundFontManager && soundfontId) {
+      const item = soundFontManager.getItemStatus(soundfontId);
+      if (item) {
+        return {
+          soundfontId: item.id,
+          soundfontName: item.name,
+          soundfontSource: item.tier === 'server-local' ? 'server-local' : 'catalog',
+        };
+      }
+    }
+    return {
+      soundfontId: soundfontId ?? null,
+      soundfontName: soundfontName ?? soundfontId ?? null,
+      soundfontSource: source,
     };
   };
 
@@ -176,12 +220,20 @@ export function attachWebSocketHandler(
           if (ctx.roomCode) {
             leaveCurrentRoom(ctx);
           }
+          const joinSoundFont = normalizeMemberSoundFontPayload(
+            msg.soundfontId,
+            msg.soundfontName,
+            msg.soundfontSource
+          );
           const res = roomManager.joinRoom(ctx.id, {
             code: msg.code,
             nickname: msg.nickname,
             password: msg.password,
             instrument: msg.instrument,
             sustainRelease: msg.sustainRelease,
+            soundfontId: joinSoundFont.soundfontId,
+            soundfontName: joinSoundFont.soundfontName,
+            soundfontSource: joinSoundFont.soundfontSource,
             role: msg.role,
           });
           if (!res.ok) {
@@ -231,6 +283,19 @@ export function attachWebSocketHandler(
         case 'member:set_sustain_release': {
           if (!ctx.roomCode) return;
           const member = roomManager.setSustainRelease(ctx.roomCode, ctx.id, msg.sustainRelease);
+          if (!member) return;
+          broadcastToRoom(ctx.roomCode, { type: 'member:updated', member });
+          break;
+        }
+
+        case 'member:set_soundfont': {
+          if (!ctx.roomCode) return;
+          const normalized = normalizeMemberSoundFontPayload(
+            msg.soundfontId,
+            msg.soundfontName,
+            msg.soundfontSource
+          );
+          const member = roomManager.setSoundFont(ctx.roomCode, ctx.id, normalized);
           if (!member) return;
           broadcastToRoom(ctx.roomCode, { type: 'member:updated', member });
           break;

@@ -433,4 +433,91 @@ describe('RoomManager', () => {
     expect(byId.get('p2')?.sustainRelease).toBe(85);
     expect(byId.get('p3')?.sustainRelease).toBe(55);
   });
+
+  it('tracks per-member active SoundFont name on join, updates silently with deduplication, and shares with late joiners', () => {
+    const rm = new RoomManager();
+    const created = rm.createRoom({ name: '成員音色顯示測試室' });
+    if (!created.ok) throw new Error('expected room');
+    const code = created.room.code;
+
+    // Default when omitted -> null fields
+    const m1 = rm.joinRoom('m1', { code, nickname: '房主' });
+    expect(m1.ok).toBe(true);
+    if (!m1.ok) return;
+    expect(m1.member.soundfontId).toBeNull();
+    expect(m1.member.soundfontName).toBeNull();
+    expect(m1.member.soundfontSource).toBeNull();
+
+    // Joining with a catalog SoundFont pre-populates MemberState
+    const m2 = rm.joinRoom('m2', {
+      code,
+      nickname: '長笛手',
+      soundfontId: 'musescore-general',
+      soundfontName: '  MuseScore   General ',
+      soundfontSource: 'catalog',
+    });
+    expect(m2.ok).toBe(true);
+    if (!m2.ok) return;
+    expect(m2.member.soundfontId).toBe('musescore-general');
+    expect(m2.member.soundfontName).toBe('MuseScore General');
+    expect(m2.member.soundfontSource).toBe('catalog');
+
+    // Joining with fallback synth normalizes soundfontId to null and applies default fallback name if omitted
+    const m3 = rm.joinRoom('m3', {
+      code,
+      nickname: '聽眾甲',
+      role: 'listener',
+      soundfontSource: 'fallback',
+    });
+    expect(m3.ok).toBe(true);
+    if (!m3.ok) return;
+    expect(m3.member.soundfontId).toBeNull();
+    expect(m3.member.soundfontName).toBe('內建 Web Audio 備援合成器');
+    expect(m3.member.soundfontSource).toBe('fallback');
+
+    const chatCountBefore = m3.state.chatHistory.length;
+
+    // Updating m1 to a custom SoundFont returns updated MemberState without adding chat spam
+    const updated1 = rm.setSoundFont(code, 'm1', {
+      soundfontId: 'custom-piano',
+      soundfontName: 'GrandPiano.sf2',
+      soundfontSource: 'user-custom',
+    });
+    expect(updated1).not.toBeNull();
+    expect(updated1?.soundfontId).toBe('custom-piano');
+    expect(updated1?.soundfontName).toBe('GrandPiano.sf2');
+    expect(updated1?.soundfontSource).toBe('user-custom');
+
+    // Redundant update returns null (deduplication)
+    expect(
+      rm.setSoundFont(code, 'm1', {
+        soundfontId: 'custom-piano',
+        soundfontName: 'GrandPiano.sf2',
+        soundfontSource: 'user-custom',
+      })
+    ).toBeNull();
+
+    // Switching to another catalog SoundFont works
+    const updated2 = rm.setSoundFont(code, 'm2', {
+      soundfontId: 'generaluser-gs',
+      soundfontName: 'GeneralUser GS v2.0',
+      soundfontSource: 'catalog',
+    });
+    expect(updated2?.soundfontName).toBe('GeneralUser GS v2.0');
+
+    // Late joiner sees all members' active SoundFont names and no extra system chat messages were emitted
+    const m4 = rm.joinRoom('m4', { code, nickname: '晚到的團員' });
+    expect(m4.ok).toBe(true);
+    if (!m4.ok) return;
+    // Only m4's own join message should be added beyond chatCountBefore
+    expect(m4.state.chatHistory.length).toBe(chatCountBefore + 1);
+
+    const byId = new Map(m4.state.members.map((m) => [m.id, m]));
+    expect(byId.get('m1')?.soundfontName).toBe('GrandPiano.sf2');
+    expect(byId.get('m1')?.soundfontSource).toBe('user-custom');
+    expect(byId.get('m2')?.soundfontName).toBe('GeneralUser GS v2.0');
+    expect(byId.get('m3')?.soundfontName).toBe('內建 Web Audio 備援合成器');
+    expect(byId.get('m3')?.soundfontSource).toBe('fallback');
+    expect(byId.get('m4')?.soundfontName).toBeNull();
+  });
 });

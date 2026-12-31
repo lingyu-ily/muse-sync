@@ -9,11 +9,18 @@ import type {
 
 export type MemberRole = 'performer' | 'listener';
 
+export type RoomSoundFontSource = 'catalog' | 'server-local' | 'user-custom';
+
+export type MemberSoundFontSource = RoomSoundFontSource | 'fallback';
+
 export interface MemberState {
   id: string;
   nickname: string;
   instrument: FfxivInstrumentId;
   sustainRelease: SustainReleaseLevel;
+  soundfontId: string | null;
+  soundfontName: string | null;
+  soundfontSource: MemberSoundFontSource | null;
   role: MemberRole;
   isHost: boolean;
   color: string;
@@ -60,8 +67,6 @@ export interface RoomSettings {
   maxPlayers: number;
   isLocked: boolean;
 }
-
-export type RoomSoundFontSource = 'catalog' | 'server-local' | 'user-custom';
 
 export type RoomSoundFontPushReason = 'manual_push' | 'lock_enabled' | 'host_changed';
 
@@ -112,6 +117,9 @@ export type ClientMessage =
       password?: string;
       instrument?: FfxivInstrumentId;
       sustainRelease?: SustainReleaseInput;
+      soundfontId?: string | null;
+      soundfontName?: string | null;
+      soundfontSource?: MemberSoundFontSource | null;
       role?: MemberRole;
     }
   | { type: 'room:leave' }
@@ -124,6 +132,12 @@ export type ClientMessage =
     }
   | { type: 'member:set_instrument'; instrument: FfxivInstrumentId }
   | { type: 'member:set_sustain_release'; sustainRelease: SustainReleaseInput }
+  | {
+      type: 'member:set_soundfont';
+      soundfontId: string | null;
+      soundfontName: string | null;
+      soundfontSource: MemberSoundFontSource | null;
+    }
   | { type: 'member:set_role'; role: MemberRole }
   | { type: 'member:set_nickname'; nickname: string }
   | { type: 'host:kick'; targetId: string }

@@ -2,8 +2,9 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { ServerMessage } from '@muse-sync/shared';
+import type { ServerMessage, SoundFontCatalogEntry } from '@muse-sync/shared';
 import { RoomManager } from '../roomManager.js';
+import type { SoundFontManager } from '../soundfontManager.js';
 import { attachWebSocketHandler, type WsHandlerHandle } from '../wsHandler.js';
 
 interface TestServer {
@@ -16,11 +17,14 @@ interface TestServer {
 
 const activeServers: TestServer[] = [];
 
-async function startTestServer(serverInstanceId?: string): Promise<TestServer> {
+async function startTestServer(
+  serverInstanceId?: string,
+  soundFontManager?: SoundFontManager
+): Promise<TestServer> {
   const server = http.createServer();
   const wss = new WebSocketServer({ server, path: '/ws' });
   const roomManager = new RoomManager({ maxRooms: 10, defaultMaxPlayers: 8 });
-  const wsHandle = attachWebSocketHandler(wss, roomManager, undefined, { serverInstanceId });
+  const wsHandle = attachWebSocketHandler(wss, roomManager, soundFontManager, { serverInstanceId });
 
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -222,5 +226,115 @@ describe('WebSocket Disconnect & Server Restart Signaling', () => {
     }
 
     c2.ws.close();
+  });
+
+  it('broadcasts member SoundFont names on join and member:set_soundfont with catalog canonicalization', async () => {
+    const fakeCatalogItem: SoundFontCatalogEntry = {
+      id: 'musescore-general',
+      name: 'MuseScore General',
+      fileName: 'MuseScore_General.sf3',
+      format: 'sf3',
+      tier: 'core',
+      sizeBytes: 39_898_000,
+      license: 'MIT',
+      description: 'Official',
+      tags: ['預設推薦'],
+      url: '/api/soundfonts/musescore-general/file',
+      availability: 'ready',
+    };
+    const stubSfManager = {
+      getItemStatus: (id: string) => (id === 'musescore-general' ? fakeCatalogItem : undefined),
+    } as unknown as SoundFontManager;
+
+    const srv = await startTestServer('boot-sf-members', stubSfManager);
+    const created = srv.roomManager.createRoom({ name: '音色列表測試房', isPublic: true });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const host = connectClient(srv.url);
+    const member = connectClient(srv.url);
+
+    await Promise.all([
+      host.waitForMessage((m) => m.type === 'server:hello'),
+      member.waitForMessage((m) => m.type === 'server:hello'),
+    ]);
+
+    // Host joins with canonicalizable catalog SoundFont (client sends spoofed/stale name)
+    host.ws.send(
+      JSON.stringify({
+        type: 'room:join',
+        code: created.room.code,
+        nickname: '房主',
+        soundfontId: 'musescore-general',
+        soundfontName: 'stale-local-label',
+        soundfontSource: 'catalog',
+      })
+    );
+    const hostState = await host.waitForMessage((m) => m.type === 'room:state');
+    expect(hostState.type).toBe('room:state');
+    if (hostState.type === 'room:state') {
+      expect(hostState.state.members[0]?.soundfontName).toBe('MuseScore General');
+      expect(hostState.state.members[0]?.soundfontSource).toBe('catalog');
+    }
+
+    // Second member joins without audio initialized yet, then switches to custom and fallback
+    member.ws.send(
+      JSON.stringify({
+        type: 'room:join',
+        code: created.room.code,
+        nickname: '團員乙',
+      })
+    );
+    const [memberState, joinedOnHost] = await Promise.all([
+      member.waitForMessage((m) => m.type === 'room:state'),
+      host.waitForMessage((m) => m.type === 'member:joined'),
+    ]);
+    if (memberState.type === 'room:state') {
+      const hostView = memberState.state.members.find((m) => m.nickname === '房主');
+      expect(hostView?.soundfontName).toBe('MuseScore General');
+    }
+    if (joinedOnHost.type === 'member:joined') {
+      expect(joinedOnHost.member.soundfontName).toBeNull();
+    }
+
+    // Member reports custom SoundFont -> broadcast via member:updated
+    member.ws.send(
+      JSON.stringify({
+        type: 'member:set_soundfont',
+        soundfontId: 'custom-1',
+        soundfontName: 'MyChoir.sf2',
+        soundfontSource: 'user-custom',
+      })
+    );
+    const customUpdateOnHost = await host.waitForMessage(
+      (m) => m.type === 'member:updated' && m.member.nickname === '團員乙' && m.member.soundfontName === 'MyChoir.sf2'
+    );
+    expect(customUpdateOnHost.type).toBe('member:updated');
+    if (customUpdateOnHost.type === 'member:updated') {
+      expect(customUpdateOnHost.member.soundfontSource).toBe('user-custom');
+    }
+
+    // Member switches to fallback synth
+    member.ws.send(
+      JSON.stringify({
+        type: 'member:set_soundfont',
+        soundfontId: null,
+        soundfontName: '內建 Web Audio 備援合成器',
+        soundfontSource: 'fallback',
+      })
+    );
+    const fallbackUpdateOnHost = await host.waitForMessage(
+      (m) =>
+        m.type === 'member:updated' &&
+        m.member.nickname === '團員乙' &&
+        m.member.soundfontSource === 'fallback'
+    );
+    expect(fallbackUpdateOnHost.type).toBe('member:updated');
+    if (fallbackUpdateOnHost.type === 'member:updated') {
+      expect(fallbackUpdateOnHost.member.soundfontName).toBe('內建 Web Audio 備援合成器');
+    }
+
+    host.ws.close();
+    member.ws.close();
   });
 });

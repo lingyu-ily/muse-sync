@@ -12,6 +12,7 @@ import {
   type CountInState,
   type FfxivInstrumentId,
   type MemberRole,
+  type MemberSoundFontSource,
   type MemberState,
   type MetronomeState,
   type ParsedScore,
@@ -63,6 +64,9 @@ export interface JoinRoomInput {
   password?: string;
   instrument?: FfxivInstrumentId;
   sustainRelease?: SustainReleaseInput;
+  soundfontId?: string | null;
+  soundfontName?: string | null;
+  soundfontSource?: MemberSoundFontSource | null;
   role?: MemberRole;
 }
 
@@ -145,9 +149,53 @@ function sanitizeSoundFontName(raw: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const DEFAULT_FALLBACK_SOUNDFONT_NAME = '內建 Web Audio 備援合成器';
+
 function sanitizeSoundFontSource(raw: unknown): RoomSoundFontSource | null {
   if (raw === 'catalog' || raw === 'server-local' || raw === 'user-custom') return raw;
   return null;
+}
+
+function sanitizeMemberSoundFontSource(raw: unknown): MemberSoundFontSource | null {
+  if (raw === 'catalog' || raw === 'server-local' || raw === 'user-custom' || raw === 'fallback') {
+    return raw;
+  }
+  return null;
+}
+
+function normalizeMemberSoundFont(input?: {
+  soundfontId?: string | null;
+  soundfontName?: string | null;
+  soundfontSource?: MemberSoundFontSource | null;
+}): {
+  soundfontId: string | null;
+  soundfontName: string | null;
+  soundfontSource: MemberSoundFontSource | null;
+} {
+  if (!input) {
+    return { soundfontId: null, soundfontName: null, soundfontSource: null };
+  }
+  const source = sanitizeMemberSoundFontSource(input.soundfontSource);
+  if (!source) {
+    return { soundfontId: null, soundfontName: null, soundfontSource: null };
+  }
+  if (source === 'fallback') {
+    return {
+      soundfontId: null,
+      soundfontName: sanitizeSoundFontName(input.soundfontName) ?? DEFAULT_FALLBACK_SOUNDFONT_NAME,
+      soundfontSource: 'fallback',
+    };
+  }
+  const id = sanitizeSoundFontId(input.soundfontId);
+  const name = sanitizeSoundFontName(input.soundfontName);
+  if (!id && !name) {
+    return { soundfontId: null, soundfontName: null, soundfontSource: null };
+  }
+  return {
+    soundfontId: id,
+    soundfontName: name ?? id,
+    soundfontSource: source,
+  };
 }
 
 function isSyncableSoundFontSource(
@@ -333,6 +381,7 @@ export class RoomManager {
     const instrument: FfxivInstrumentId =
       input.instrument && isValidInstrumentId(input.instrument) ? input.instrument : 'harp';
     const sustainRelease: SustainReleaseLevel = normalizeSustainRelease(input.sustainRelease);
+    const soundfont = normalizeMemberSoundFont(input);
     const role: MemberRole = input.role === 'listener' ? 'listener' : 'performer';
     const color = MEMBER_COLORS[room.nextColorIndex % MEMBER_COLORS.length];
     room.nextColorIndex++;
@@ -342,6 +391,9 @@ export class RoomManager {
       nickname: sanitizeNickname(input.nickname),
       instrument,
       sustainRelease,
+      soundfontId: soundfont.soundfontId,
+      soundfontName: soundfont.soundfontName,
+      soundfontSource: soundfont.soundfontSource,
       role,
       isHost,
       color,
@@ -483,6 +535,34 @@ export class RoomManager {
 
     member.sustainRelease = normalized;
     return member;
+  }
+
+  setSoundFont(
+    codeRaw: string,
+    memberId: string,
+    input: {
+      soundfontId?: string | null;
+      soundfontName?: string | null;
+      soundfontSource?: MemberSoundFontSource | null;
+    }
+  ): MemberState | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) return null;
+
+    const next = normalizeMemberSoundFont(input);
+    if (
+      member.soundfontId === next.soundfontId &&
+      member.soundfontName === next.soundfontName &&
+      member.soundfontSource === next.soundfontSource
+    ) {
+      return null;
+    }
+
+    member.soundfontId = next.soundfontId;
+    member.soundfontName = next.soundfontName;
+    member.soundfontSource = next.soundfontSource;
+    return { ...member };
   }
 
   setRole(

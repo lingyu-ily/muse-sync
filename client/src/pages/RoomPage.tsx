@@ -9,6 +9,7 @@ import {
   type CountInState,
   type FfxivInstrumentId,
   type MemberRole,
+  type MemberSoundFontSource,
   type MemberState,
   type MetronomeState,
   type OmrHealthStatus,
@@ -126,6 +127,35 @@ function formatDuration(ms: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function extractMemberSoundFont(info: SoundFontInfo): {
+  soundfontId: string | null;
+  soundfontName: string | null;
+  soundfontSource: MemberSoundFontSource | null;
+} {
+  if (
+    info.status === 'sf2' &&
+    (info.source === 'catalog' || info.source === 'server-local' || info.source === 'user-custom')
+  ) {
+    return {
+      soundfontId: info.activeId,
+      soundfontName: info.name,
+      soundfontSource: info.source,
+    };
+  }
+  if (info.status === 'fallback') {
+    return {
+      soundfontId: null,
+      soundfontName: info.name,
+      soundfontSource: 'fallback',
+    };
+  }
+  return {
+    soundfontId: null,
+    soundfontName: null,
+    soundfontSource: null,
+  };
 }
 
 export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnterRoom }: RoomPageProps) {
@@ -269,6 +299,11 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     id: string | null;
     source: string | null;
     reverb: number;
+  } | null>(null);
+  const lastReportedMemberSfRef = useRef<{
+    id: string | null;
+    name: string | null;
+    source: MemberSoundFontSource | null;
   } | null>(null);
 
   const selfMember = members.find((m) => m.id === selfId);
@@ -586,6 +621,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       verifiedPasswordRef.current = pw;
       setJoinError(null);
       setNeedPassword(false);
+      const initialSf = extractMemberSoundFont(audioEngine.getStatus());
       wsRef.current?.send({
         type: 'room:join',
         code: roomCode,
@@ -593,6 +629,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         password: pw,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
+        soundfontId: initialSf.soundfontId,
+        soundfontName: initialSf.soundfontName,
+        soundfontSource: initialSf.soundfontSource,
         role: roleRef.current,
       });
     },
@@ -873,6 +912,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     });
 
     client.connect(() => {
+      const initialSf = extractMemberSoundFont(audioEngine.getStatus());
       client.send({
         type: 'room:join',
         code: roomCode,
@@ -880,6 +920,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         password: verifiedPasswordRef.current,
         instrument: instrumentRef.current,
         sustainRelease: sustainReleaseRef.current,
+        soundfontId: initialSf.soundfontId,
+        soundfontName: initialSf.soundfontName,
+        soundfontSource: initialSf.soundfontSource,
         role: roleRef.current,
       });
     });
@@ -976,6 +1019,40 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     sfInfo.source,
     sfInfo.reverbLevel,
   ]);
+
+  // Every member reports settled SoundFont state so the member list displays each member's timbre
+  useEffect(() => {
+    if (wsStatus !== 'connected' || !selfId) {
+      lastReportedMemberSfRef.current = null;
+      return;
+    }
+    if (sfInfo.status === 'loading' || sfInfo.status === 'idle') {
+      return;
+    }
+
+    const payload = extractMemberSoundFont(sfInfo);
+    const prev = lastReportedMemberSfRef.current;
+    if (
+      prev &&
+      prev.id === payload.soundfontId &&
+      prev.name === payload.soundfontName &&
+      prev.source === payload.soundfontSource
+    ) {
+      return;
+    }
+
+    lastReportedMemberSfRef.current = {
+      id: payload.soundfontId,
+      name: payload.soundfontName,
+      source: payload.soundfontSource,
+    };
+    wsRef.current?.send({
+      type: 'member:set_soundfont',
+      soundfontId: payload.soundfontId,
+      soundfontName: payload.soundfontName,
+      soundfontSource: payload.soundfontSource,
+    });
+  }, [wsStatus, selfId, sfInfo.status, sfInfo.activeId, sfInfo.name, sfInfo.source]);
 
   // Web MIDI initialization
   useEffect(() => {
@@ -2024,6 +2101,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               members={members}
               selfId={selfId}
               isRoomLocked={Boolean(settings?.isLocked)}
+              sfInfo={sfInfo}
+              roomSoundFont={roomSoundFont}
               activityLevels={activityLevels}
               mixerMap={mixerMap}
               onChangeMixer={handleChangeMixer}

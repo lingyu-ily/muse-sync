@@ -1,11 +1,31 @@
-import { getInstrument, type MemberRole, type MemberState } from '@muse-sync/shared';
-import { Crown, Headphones, Lock, Music2, Unlock, UserX, Volume2, VolumeX } from 'lucide-react';
-import type { MemberMixerState } from '../audio/audioEngine.js';
+import {
+  getInstrument,
+  type MemberRole,
+  type MemberSoundFontSource,
+  type MemberState,
+  type RoomSoundFontState,
+} from '@muse-sync/shared';
+import {
+  Check,
+  Crown,
+  FileAudio,
+  Headphones,
+  Loader2,
+  Lock,
+  Music2,
+  Unlock,
+  UserX,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type { MemberMixerState, SoundFontInfo } from '../audio/audioEngine.js';
 
 interface MemberMixerProps {
   members: MemberState[];
   selfId: string;
   isRoomLocked: boolean;
+  sfInfo?: SoundFontInfo;
+  roomSoundFont?: RoomSoundFontState | null;
   activityLevels: Record<string, number>;
   mixerMap: Record<string, MemberMixerState>;
   onChangeMixer: (memberId: string, patch: Partial<MemberMixerState>) => void;
@@ -15,11 +35,95 @@ interface MemberMixerProps {
   onToggleLock: () => void;
 }
 
+interface MemberSoundFontDisplay {
+  isLoading: boolean;
+  name: string;
+  source: MemberSoundFontSource | null;
+  isSyncedWithHost: boolean;
+  tooltip: string;
+}
+
+function resolveMemberSoundFontDisplay(
+  member: MemberState,
+  isSelf: boolean,
+  sfInfo?: SoundFontInfo,
+  roomSoundFont?: RoomSoundFontState | null
+): MemberSoundFontDisplay {
+  if (isSelf && sfInfo?.status === 'loading') {
+    return {
+      isLoading: true,
+      name: sfInfo.name,
+      source: null,
+      isSyncedWithHost: false,
+      tooltip: sfInfo.name,
+    };
+  }
+
+  let soundfontId = member.soundfontId;
+  let soundfontName = member.soundfontName;
+  let source = member.soundfontSource;
+
+  if (isSelf && !soundfontName && sfInfo) {
+    if (
+      sfInfo.status === 'sf2' &&
+      (sfInfo.source === 'catalog' || sfInfo.source === 'server-local' || sfInfo.source === 'user-custom')
+    ) {
+      soundfontId = sfInfo.activeId;
+      soundfontName = sfInfo.name;
+      source = sfInfo.source;
+    } else if (sfInfo.status === 'fallback') {
+      soundfontId = null;
+      soundfontName = sfInfo.name;
+      source = 'fallback';
+    }
+  }
+
+  const hostSyncableId =
+    roomSoundFont?.soundfontId &&
+    (roomSoundFont.source === 'catalog' || roomSoundFont.source === 'server-local')
+      ? roomSoundFont.soundfontId
+      : null;
+
+  const isSyncedWithHost = Boolean(
+    !member.isHost &&
+      hostSyncableId &&
+      soundfontId === hostSyncableId &&
+      (source === 'catalog' || source === 'server-local')
+  );
+
+  if (!source || !soundfontName) {
+    return {
+      isLoading: false,
+      name: '尚未啟動音訊',
+      source: null,
+      isSyncedWithHost: false,
+      tooltip: '尚未啟動音訊引擎',
+    };
+  }
+
+  const tooltip =
+    source === 'user-custom'
+      ? `音色：${soundfontName}（本機自訂）`
+      : isSyncedWithHost
+        ? `音色：${soundfontName}（已與房主音色同步）`
+        : `音色：${soundfontName}`;
+
+  return {
+    isLoading: false,
+    name: soundfontName,
+    source,
+    isSyncedWithHost,
+    tooltip,
+  };
+}
+
 export function MemberMixer(props: MemberMixerProps) {
   const {
     members,
     selfId,
     isRoomLocked,
+    sfInfo,
+    roomSoundFont,
     activityLevels,
     mixerMap,
     onChangeMixer,
@@ -86,6 +190,7 @@ export function MemberMixer(props: MemberMixerProps) {
           const inst = getInstrument(member.instrument);
           const level = activityLevels[member.id] ?? 0;
           const isSelf = member.id === selfId;
+          const sfDisplay = resolveMemberSoundFontDisplay(member, isSelf, sfInfo, roomSoundFont);
 
           return (
             <div
@@ -140,6 +245,56 @@ export function MemberMixer(props: MemberMixerProps) {
                     </>
                   )}
                 </div>
+              </div>
+
+              {/* Member active SoundFont timbre row */}
+              <div
+                title={sfDisplay.tooltip}
+                className="mt-1.5 flex items-center gap-1.5 border-t border-eorzea-border/40 pt-1.5 text-[11px] leading-tight"
+              >
+                {sfDisplay.isLoading ? (
+                  <Loader2
+                    className="h-3 w-3 shrink-0 animate-spin text-eorzea-aether"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <FileAudio
+                    aria-hidden="true"
+                    className={`h-3 w-3 shrink-0 ${
+                      sfDisplay.source === 'catalog' || sfDisplay.source === 'server-local'
+                        ? 'text-eorzea-gold'
+                        : sfDisplay.source === 'user-custom'
+                          ? 'text-eorzea-aether'
+                          : sfDisplay.source === 'fallback'
+                            ? 'text-amber-300/80'
+                            : 'text-eorzea-muted/55'
+                    }`}
+                  />
+                )}
+                <span
+                  className={`min-w-0 flex-1 truncate ${
+                    sfDisplay.isLoading
+                      ? 'text-eorzea-aether'
+                      : sfDisplay.source === 'catalog' ||
+                          sfDisplay.source === 'server-local' ||
+                          sfDisplay.source === 'user-custom'
+                        ? 'font-medium text-eorzea-ivory/85'
+                        : sfDisplay.source === 'fallback'
+                          ? 'text-amber-200/85'
+                          : 'text-eorzea-muted/70'
+                  }`}
+                >
+                  {sfDisplay.name}
+                </span>
+                {sfDisplay.source === 'user-custom' && (
+                  <span className="shrink-0 text-[11px] text-eorzea-aether/80">本機自訂</span>
+                )}
+                {sfDisplay.isSyncedWithHost && (
+                  <Check
+                    className="h-3 w-3 shrink-0 text-emerald-400"
+                    aria-label="已與房主音色同步"
+                  />
+                )}
               </div>
 
               {/* Independent mixer fader + Mute / Solo */}
