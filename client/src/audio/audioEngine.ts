@@ -1,15 +1,16 @@
 import {
   DEFAULT_SOUNDFONT_ID,
-  DEFAULT_SUSTAIN_RELEASE_PRESET,
+  DEFAULT_SUSTAIN_RELEASE_LEVEL,
   cc72ToFallbackReleaseMultiplier,
   expandInstrumentNotes,
   getInstrument,
-  getSustainReleaseCc72,
-  getSustainReleaseFallbackMultiplier,
+  getSustainReleaseParams,
+  normalizeSustainRelease,
   type FfxivInstrumentId,
   type SoundFontCatalogEntry,
   type SoundFontCatalogResponse,
-  type SustainReleasePreset,
+  type SustainReleaseInput,
+  type SustainReleaseLevel,
 } from '@muse-sync/shared';
 import { WorkletSynthesizer } from 'spessasynth_lib';
 import type { MIDIController } from 'spessasynth_core';
@@ -62,6 +63,8 @@ interface MemberChannelBinding {
   midiChannel: number;
   instrument: FfxivInstrumentId;
   activeNoteExpansions: Map<number, number[]>; // incomingNote -> synth notes
+  pendingNoteOffTimers: Map<number, number>; // incomingNote -> delayed release timer
+  pedalDown: boolean;
 }
 
 interface AccompanimentChannelBinding {
@@ -175,7 +178,8 @@ export class MuseAudioEngine {
   private accompanimentVolume = 0.65;
   private accompanimentMuted = false;
   private readonly mixer = new Map<string, MemberMixerState>();
-  private readonly memberSustainReleases = new Map<string, SustainReleasePreset>();
+  private readonly memberSustainReleases = new Map<string, SustainReleaseLevel>();
+  private readonly memberPedalStates = new Map<string, boolean>();
   private readonly activityLevels = new Map<string, number>();
   private usedChannels = new Set<number>();
   private totalAllocatedChannels = 16;
@@ -183,7 +187,7 @@ export class MuseAudioEngine {
   // Dedicated private audition channel & timers
   private previewChannel: number | null = null;
   private previewTimers: number[] = [];
-  private localPreviewSustainRelease: SustainReleasePreset = DEFAULT_SUSTAIN_RELEASE_PRESET;
+  private localPreviewSustainRelease: SustainReleaseLevel = DEFAULT_SUSTAIN_RELEASE_LEVEL;
 
   // Concurrency control for SoundFont switching
   private loadToken = 0;
@@ -302,13 +306,17 @@ export class MuseAudioEngine {
     this.fallback = new FallbackSynth(ctx, masterGain);
     this.recorder = new EnsembleRecorder(ctx, compressor);
 
-    // Sync any sustain release presets configured before AudioContext creation
-    for (const [memberId, preset] of this.memberSustainReleases.entries()) {
-      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+    // Sync any sustain release levels configured before AudioContext creation
+    for (const [memberId, level] of this.memberSustainReleases.entries()) {
+      const inst = this.bindings.get(memberId)?.instrument ?? 'piano';
+      this.fallback.setReleaseMultiplier(
+        memberId,
+        getSustainReleaseParams(level, inst).fallbackMultiplier
+      );
     }
     this.fallback.setReleaseMultiplier(
       '__preview',
-      getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
+      getSustainReleaseParams(this.localPreviewSustainRelease, 'piano').fallbackMultiplier
     );
 
     if (ctx.state === 'suspended') {
@@ -859,6 +867,8 @@ export class MuseAudioEngine {
     }
     const ch = this.previewChannel;
 
+    const sustainParams = getSustainReleaseParams(this.localPreviewSustainRelease, instrumentId);
+
     if (this.synth && this.sfInfo.status === 'sf2') {
       try {
         const midiCh = this.synth.midiChannels[ch];
@@ -867,11 +877,7 @@ export class MuseAudioEngine {
           this.synth.programChange(ch, inst.gmProgram);
         }
         this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
-        this.synth.controllerChange(
-          ch,
-          72 as MIDIController,
-          getSustainReleaseCc72(this.localPreviewSustainRelease)
-        );
+        this.synth.controllerChange(ch, 72 as MIDIController, sustainParams.cc72Value);
         midiCh?.setSystemParameter('isMuted', false);
         midiCh?.setSystemParameter('gain', 0.92);
       } catch {
@@ -879,10 +885,7 @@ export class MuseAudioEngine {
       }
     } else if (this.fallback) {
       this.fallback.setChannelVolume('__preview', 0.92);
-      this.fallback.setReleaseMultiplier(
-        '__preview',
-        getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
-      );
+      this.fallback.setReleaseMultiplier('__preview', sustainParams.fallbackMultiplier);
     }
 
     // Build musical audition sequence tailored to the selected FFXIV instrument
@@ -964,7 +967,7 @@ export class MuseAudioEngine {
             this.fallback.noteOff('__preview', n);
           }
         }
-      }, step.delayMs + step.durationMs);
+      }, step.delayMs + step.durationMs + Math.min(sustainParams.holdDelayMs, 1400));
 
       this.previewTimers.push(onTimer, offTimer);
     }
@@ -989,6 +992,8 @@ export class MuseAudioEngine {
     }
     const ch = this.previewChannel;
 
+    const sustainParams = getSustainReleaseParams(this.localPreviewSustainRelease, instrumentId);
+
     if (this.synth && this.sfInfo.status === 'sf2') {
       try {
         const midiCh = this.synth.midiChannels[ch];
@@ -997,11 +1002,7 @@ export class MuseAudioEngine {
           this.synth.programChange(ch, inst.gmProgram);
         }
         this.synth.controllerChange(ch, 91 as MIDIController, DEFAULT_CHANNEL_REVERB_SEND);
-        this.synth.controllerChange(
-          ch,
-          72 as MIDIController,
-          getSustainReleaseCc72(this.localPreviewSustainRelease)
-        );
+        this.synth.controllerChange(ch, 72 as MIDIController, sustainParams.cc72Value);
         midiCh?.setSystemParameter('isMuted', false);
         midiCh?.setSystemParameter('gain', 0.85);
       } catch {
@@ -1009,10 +1010,7 @@ export class MuseAudioEngine {
       }
     } else if (this.fallback) {
       this.fallback.setChannelVolume('__preview', 0.85);
-      this.fallback.setReleaseMultiplier(
-        '__preview',
-        getSustainReleaseFallbackMultiplier(this.localPreviewSustainRelease)
-      );
+      this.fallback.setReleaseMultiplier('__preview', sustainParams.fallbackMultiplier);
     }
 
     const expanded = expandInstrumentNotes(instrumentId, clampedNote);
@@ -1036,7 +1034,7 @@ export class MuseAudioEngine {
           this.fallback.noteOff('__preview', n);
         }
       }
-    }, Math.max(80, durationMs));
+    }, Math.max(80, durationMs) + sustainParams.holdDelayMs);
 
     this.previewTimers.push(offTimer);
   }
@@ -1078,10 +1076,19 @@ export class MuseAudioEngine {
         midiChannel,
         instrument,
         activeNoteExpansions: new Map(),
+        pendingNoteOffTimers: new Map(),
+        pedalDown: this.memberPedalStates.get(memberId) ?? false,
       };
       this.bindings.set(memberId, binding);
       this.applyInstrumentToChannel(binding);
       this.applySustainReleaseToBinding(memberId, binding);
+      if (binding.pedalDown && this.synth) {
+        try {
+          this.synth.controllerChange(binding.midiChannel, 64 as MIDIController, 127);
+        } catch {
+          // ignore
+        }
+      }
       this.applyMixerToMember(memberId);
     } else if (binding.instrument !== instrument) {
       this.allNotesOff(memberId);
@@ -1093,48 +1100,91 @@ export class MuseAudioEngine {
   }
 
   private applySustainReleaseToBinding(memberId: string, binding: MemberChannelBinding): void {
-    const preset = this.memberSustainReleases.get(memberId) ?? DEFAULT_SUSTAIN_RELEASE_PRESET;
+    const level = this.memberSustainReleases.get(memberId) ?? DEFAULT_SUSTAIN_RELEASE_LEVEL;
+    const params = getSustainReleaseParams(level, binding.instrument);
     if (this.synth) {
       try {
-        this.synth.controllerChange(
-          binding.midiChannel,
-          72 as MIDIController,
-          getSustainReleaseCc72(preset)
-        );
+        this.synth.controllerChange(binding.midiChannel, 72 as MIDIController, params.cc72Value);
       } catch {
         // ignore
       }
     }
     if (this.fallback) {
-      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+      this.fallback.setReleaseMultiplier(memberId, params.fallbackMultiplier);
     }
   }
 
-  setMemberSustainRelease(memberId: string, preset: SustainReleasePreset): void {
-    this.memberSustainReleases.set(memberId, preset);
+  setMemberSustainRelease(memberId: string, value: SustainReleaseInput): void {
+    const level = normalizeSustainRelease(value);
+    this.memberSustainReleases.set(memberId, level);
     const binding = this.bindings.get(memberId);
     if (binding) {
       this.applySustainReleaseToBinding(memberId, binding);
     } else if (this.fallback) {
-      this.fallback.setReleaseMultiplier(memberId, getSustainReleaseFallbackMultiplier(preset));
+      this.fallback.setReleaseMultiplier(
+        memberId,
+        getSustainReleaseParams(level, 'piano').fallbackMultiplier
+      );
     }
   }
 
-  setLocalPreviewSustainRelease(preset: SustainReleasePreset): void {
-    this.localPreviewSustainRelease = preset;
+  setLocalPreviewSustainRelease(value: SustainReleaseInput): void {
+    const level = normalizeSustainRelease(value);
+    this.localPreviewSustainRelease = level;
+    const params = getSustainReleaseParams(level, 'piano');
     if (this.previewChannel !== null && this.synth) {
       try {
-        this.synth.controllerChange(
-          this.previewChannel,
-          72 as MIDIController,
-          getSustainReleaseCc72(preset)
-        );
+        this.synth.controllerChange(this.previewChannel, 72 as MIDIController, params.cc72Value);
       } catch {
         // ignore
       }
     }
     if (this.fallback) {
-      this.fallback.setReleaseMultiplier('__preview', getSustainReleaseFallbackMultiplier(preset));
+      this.fallback.setReleaseMultiplier('__preview', params.fallbackMultiplier);
+    }
+  }
+
+  private sendImmediateNoteOff(
+    memberId: string,
+    binding: MemberChannelBinding,
+    midiNote: number
+  ): void {
+    const pendingTimer = binding.pendingNoteOffTimers.get(midiNote);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      binding.pendingNoteOffTimers.delete(midiNote);
+    }
+
+    const expanded = binding.activeNoteExpansions.get(midiNote) ?? [midiNote];
+    binding.activeNoteExpansions.delete(midiNote);
+
+    if (this.synth && this.sfInfo.status === 'sf2') {
+      for (const n of expanded) {
+        this.synth.noteOff(binding.midiChannel, n);
+      }
+    } else if (this.fallback) {
+      for (const n of expanded) {
+        this.fallback.noteOff(memberId, n);
+      }
+    }
+  }
+
+  private clearPendingNoteOffTimers(
+    memberId: string,
+    binding: MemberChannelBinding,
+    flushToSynth: boolean
+  ): void {
+    if (binding.pendingNoteOffTimers.size === 0) return;
+    const pendingNotes = Array.from(binding.pendingNoteOffTimers.keys());
+    for (const note of pendingNotes) {
+      const timerId = binding.pendingNoteOffTimers.get(note);
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+      binding.pendingNoteOffTimers.delete(note);
+      if (flushToSynth) {
+        this.sendImmediateNoteOff(memberId, binding, note);
+      }
     }
   }
 
@@ -1176,6 +1226,7 @@ export class MuseAudioEngine {
     }
     this.mixer.delete(memberId);
     this.memberSustainReleases.delete(memberId);
+    this.memberPedalStates.delete(memberId);
     this.activityLevels.delete(memberId);
     this.fallback?.removeChannel(memberId);
   }
@@ -1241,6 +1292,10 @@ export class MuseAudioEngine {
     }
 
     const binding = this.ensureBinding(memberId, instrument);
+    // Cancel any lingering delayed-release timer for the same key so rapid retriggers stay crisp
+    if (binding.pendingNoteOffTimers.has(midiNote)) {
+      this.sendImmediateNoteOff(memberId, binding, midiNote);
+    }
     const expanded = expandInstrumentNotes(instrument, midiNote);
 
     // Track expanded notes for clean noteOff
@@ -1265,22 +1320,41 @@ export class MuseAudioEngine {
     const binding = this.bindings.get(memberId);
     if (!binding) return;
 
-    const expanded = binding.activeNoteExpansions.get(midiNote) ?? [midiNote];
-    binding.activeNoteExpansions.delete(midiNote);
-
-    if (this.synth && this.sfInfo.status === 'sf2') {
-      for (const n of expanded) {
-        this.synth.noteOff(binding.midiChannel, n);
-      }
-    } else if (this.fallback) {
-      for (const n of expanded) {
-        this.fallback.noteOff(memberId, n);
-      }
+    const existingTimer = binding.pendingNoteOffTimers.get(midiNote);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      binding.pendingNoteOffTimers.delete(midiNote);
     }
+
+    const level = this.memberSustainReleases.get(memberId) ?? DEFAULT_SUSTAIN_RELEASE_LEVEL;
+    const params = getSustainReleaseParams(level, binding.instrument);
+
+    // While sustain pedal (CC64) is held, pass noteOff immediately so releasing the pedal stops cleanly
+    if (binding.pedalDown || params.holdDelayMs <= 0) {
+      this.sendImmediateNoteOff(memberId, binding, midiNote);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      binding.pendingNoteOffTimers.delete(midiNote);
+      this.sendImmediateNoteOff(memberId, binding, midiNote);
+    }, params.holdDelayMs);
+    binding.pendingNoteOffTimers.set(midiNote, timer);
   }
 
   controlChange(memberId: string, controller: number, value: number): void {
     const binding = this.bindings.get(memberId);
+    if (controller === 64) {
+      const nextPedalDown = value >= 64;
+      this.memberPedalStates.set(memberId, nextPedalDown);
+      if (binding) {
+        binding.pedalDown = nextPedalDown;
+        if (!nextPedalDown) {
+          // Lifting the sustain pedal clears any lingering delayed tails so chord changes stay clean
+          this.clearPendingNoteOffTimers(memberId, binding, true);
+        }
+      }
+    }
     if (this.synth && this.sfInfo.status === 'sf2' && binding) {
       this.synth.controllerChange(binding.midiChannel, controller as MIDIController, value);
     }
@@ -1311,8 +1385,11 @@ export class MuseAudioEngine {
 
   allNotesOff(memberId?: string): void {
     if (memberId) {
+      this.memberPedalStates.set(memberId, false);
       const binding = this.bindings.get(memberId);
       if (binding) {
+        this.clearPendingNoteOffTimers(memberId, binding, false);
+        binding.pedalDown = false;
         binding.activeNoteExpansions.clear();
         if (this.synth) {
           try {
@@ -1327,7 +1404,10 @@ export class MuseAudioEngine {
       return;
     }
 
-    for (const b of this.bindings.values()) {
+    this.memberPedalStates.clear();
+    for (const [id, b] of this.bindings.entries()) {
+      this.clearPendingNoteOffTimers(id, b, false);
+      b.pedalDown = false;
       b.activeNoteExpansions.clear();
     }
     if (this.synth) {

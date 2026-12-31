@@ -3,7 +3,7 @@ import {
   DEFAULT_VELOCITY_CONFIG,
   applyRangeLimit,
   createDefaultPlaybackState,
-  normalizeSustainReleasePreset,
+  normalizeSustainRelease,
   resolveVelocity,
   type ChatMessage,
   type CountInState,
@@ -17,7 +17,8 @@ import {
   type RoomScoreState,
   type RoomSettings,
   type RoomSoundFontState,
-  type SustainReleasePreset,
+  type SustainReleaseInput,
+  type SustainReleaseLevel,
   type VelocityConfig,
 } from '@muse-sync/shared';
 import {
@@ -106,7 +107,7 @@ interface StoredPrefs {
   instrument?: FfxivInstrumentId;
   velocityConfig?: VelocityConfig;
   ffxivRangeMode?: boolean;
-  sustainRelease?: SustainReleasePreset;
+  sustainRelease?: SustainReleaseInput;
   keyboardLayout?: KeyboardLayoutMode;
   baseOctave?: number;
 }
@@ -173,8 +174,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     prefs.velocityConfig ?? DEFAULT_VELOCITY_CONFIG
   );
   const [ffxivRangeMode, setFfxivRangeMode] = useState<boolean>(prefs.ffxivRangeMode ?? false);
-  const [sustainRelease, setSustainRelease] = useState<SustainReleasePreset>(() =>
-    normalizeSustainReleasePreset(prefs.sustainRelease)
+  const [sustainRelease, setSustainRelease] = useState<SustainReleaseLevel>(() =>
+    normalizeSustainRelease(prefs.sustainRelease)
   );
   const [keybindings, setKeybindings] = useState<KeybindingConfig>(() =>
     loadKeybindingConfig(prefs.keyboardLayout)
@@ -263,6 +264,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   const sawServerRestartInRoomRef = useRef(false);
   const syncToastTimerRef = useRef<number | null>(null);
   const headerForceTimerRef = useRef<number | null>(null);
+  const sustainSyncTimerRef = useRef<number | null>(null);
   const lastReportedSfRef = useRef<{
     id: string | null;
     source: string | null;
@@ -428,6 +430,9 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       }
       if (headerForceTimerRef.current !== null) {
         window.clearTimeout(headerForceTimerRef.current);
+      }
+      if (sustainSyncTimerRef.current !== null) {
+        window.clearTimeout(sustainSyncTimerRef.current);
       }
     };
   }, []);
@@ -648,7 +653,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           setSettings(msg.state.settings);
           setMembers(msg.state.members);
           for (const m of msg.state.members) {
-            audioEngine.setMemberSustainRelease(m.id, normalizeSustainReleasePreset(m.sustainRelease));
+            audioEngine.setMemberSustainRelease(m.id, normalizeSustainRelease(m.sustainRelease));
           }
           setMessages(msg.state.chatHistory);
           setMetronome(msg.state.metronome);
@@ -725,7 +730,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         case 'member:joined': {
           audioEngine.setMemberSustainRelease(
             msg.member.id,
-            normalizeSustainReleasePreset(msg.member.sustainRelease)
+            normalizeSustainRelease(msg.member.sustainRelease)
           );
           setMembers((prev) => [...prev.filter((m) => m.id !== msg.member.id), msg.member]);
           break;
@@ -744,7 +749,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         case 'member:updated': {
           audioEngine.setMemberSustainRelease(
             msg.member.id,
-            normalizeSustainReleasePreset(msg.member.sustainRelease)
+            normalizeSustainRelease(msg.member.sustainRelease)
           );
           setMembers((prev) => prev.map((m) => (m.id === msg.member.id ? msg.member : m)));
           break;
@@ -1205,11 +1210,21 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     wsRef.current?.send({ type: 'member:set_instrument', instrument: next });
   };
 
-  const handleChangeSustainRelease = (next: SustainReleasePreset) => {
-    setSustainRelease(next);
-    audioEngine.setMemberSustainRelease(selfIdRef.current || 'local', next);
-    audioEngine.setLocalPreviewSustainRelease(next);
-    wsRef.current?.send({ type: 'member:set_sustain_release', sustainRelease: next });
+  const handleChangeSustainRelease = (next: SustainReleaseLevel) => {
+    const normalized = normalizeSustainRelease(next);
+    setSustainRelease(normalized);
+    audioEngine.setMemberSustainRelease(selfIdRef.current || 'local', normalized);
+    audioEngine.setLocalPreviewSustainRelease(normalized);
+    if (sustainSyncTimerRef.current !== null) {
+      window.clearTimeout(sustainSyncTimerRef.current);
+    }
+    sustainSyncTimerRef.current = window.setTimeout(() => {
+      sustainSyncTimerRef.current = null;
+      wsRef.current?.send({
+        type: 'member:set_sustain_release',
+        sustainRelease: sustainReleaseRef.current,
+      });
+    }, 100);
   };
 
   const handleCopyInvite = async () => {

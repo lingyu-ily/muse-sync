@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_SUSTAIN_RELEASE_LEVEL,
   DEFAULT_SUSTAIN_RELEASE_PRESET,
   FFXIV_INSTRUMENTS,
   INSTRUMENT_CATEGORIES,
@@ -7,9 +8,14 @@ import {
   applyRangeLimit,
   cc72ToFallbackReleaseMultiplier,
   expandInstrumentNotes,
+  formatSustainReleaseStatus,
+  getMatchingSustainPreset,
   getSustainReleaseCc72,
   getSustainReleaseFallbackMultiplier,
+  getSustainReleaseParams,
+  isValidSustainRelease,
   isValidSustainReleasePreset,
+  normalizeSustainRelease,
   normalizeSustainReleasePreset,
   resolveVelocity,
 } from '@muse-sync/shared';
@@ -66,29 +72,92 @@ describe('FFXIV Instruments & Velocity Engine (shared)', () => {
     expect(hard).toBeLessThan(lin);
   });
 
-  it('maps sustain release presets (short / medium / long) monotonically to CC72 and fallback multipliers', () => {
+  it('maps continuous sustain release (0-100) and legacy presets with instrument-aware hybrid profiles', () => {
     expect(DEFAULT_SUSTAIN_RELEASE_PRESET).toBe('medium');
-    expect(SUSTAIN_RELEASE_OPTIONS.map((o) => o.id)).toEqual(['short', 'medium', 'long']);
+    expect(DEFAULT_SUSTAIN_RELEASE_LEVEL).toBe(55);
+    expect(SUSTAIN_RELEASE_OPTIONS.map((o) => [o.id, o.level])).toEqual([
+      ['short', 20],
+      ['medium', 55],
+      ['long', 85],
+    ]);
+
+    // Legacy preset & numeric validation/migration
     expect(isValidSustainReleasePreset('short')).toBe(true);
-    expect(isValidSustainReleasePreset('medium')).toBe(true);
-    expect(isValidSustainReleasePreset('long')).toBe(true);
     expect(isValidSustainReleasePreset('invalid')).toBe(false);
     expect(normalizeSustainReleasePreset('unknown')).toBe('medium');
 
-    const ccShort = getSustainReleaseCc72('short');
-    const ccMed = getSustainReleaseCc72('medium');
-    const ccLong = getSustainReleaseCc72('long');
-    expect(ccMed).toBe(64);
-    expect(ccShort).toBeLessThan(ccMed);
-    expect(ccLong).toBeGreaterThan(ccMed);
+    expect(isValidSustainRelease('short')).toBe(true);
+    expect(isValidSustainRelease('medium')).toBe(true);
+    expect(isValidSustainRelease('long')).toBe(true);
+    expect(isValidSustainRelease(0)).toBe(true);
+    expect(isValidSustainRelease(55)).toBe(true);
+    expect(isValidSustainRelease(100)).toBe(true);
+    expect(isValidSustainRelease(-1)).toBe(false);
+    expect(isValidSustainRelease(101)).toBe(false);
+    expect(isValidSustainRelease(Number.NaN)).toBe(false);
+    expect(isValidSustainRelease('invalid')).toBe(false);
 
-    const fbShort = getSustainReleaseFallbackMultiplier('short');
-    const fbMed = getSustainReleaseFallbackMultiplier('medium');
-    const fbLong = getSustainReleaseFallbackMultiplier('long');
-    expect(fbMed).toBe(1.0);
-    expect(fbShort).toBeLessThan(fbMed);
-    expect(fbLong).toBeGreaterThan(fbMed);
+    expect(normalizeSustainRelease('short')).toBe(20);
+    expect(normalizeSustainRelease('medium')).toBe(55);
+    expect(normalizeSustainRelease('long')).toBe(85);
+    expect(normalizeSustainRelease(72.6)).toBe(73);
+    expect(normalizeSustainRelease(140)).toBe(100);
+    expect(normalizeSustainRelease(-10)).toBe(0);
+    expect(normalizeSustainRelease('unknown')).toBe(55);
 
+    expect(getMatchingSustainPreset(20)).toBe('short');
+    expect(getMatchingSustainPreset(55)).toBe('medium');
+    expect(getMatchingSustainPreset(85)).toBe('long');
+    expect(getMatchingSustainPreset(60)).toBeNull();
+    expect(formatSustainReleaseStatus(55)).toBe('中 · 55%');
+    expect(formatSustainReleaseStatus(72)).toBe('偏長 · 72%');
+
+    // Decaying instruments (e.g. piano) receive monotonic holdDelayMs + CC72 + fallback multipliers
+    const p0 = getSustainReleaseParams(0, 'piano');
+    const pShort = getSustainReleaseParams(20, 'piano');
+    const pMed = getSustainReleaseParams(55, 'piano');
+    const pLong = getSustainReleaseParams(85, 'piano');
+    const pMax = getSustainReleaseParams(100, 'piano');
+    expect(pMed.profile).toBe('decaying');
+    expect(p0.holdDelayMs).toBe(0);
+    expect(pShort.holdDelayMs).toBeGreaterThan(p0.holdDelayMs);
+    expect(pMed.holdDelayMs).toBeGreaterThan(pShort.holdDelayMs);
+    expect(pLong.holdDelayMs).toBeGreaterThan(pMed.holdDelayMs);
+    expect(pMax.holdDelayMs).toBeGreaterThan(pLong.holdDelayMs);
+    expect(pShort.cc72Value).toBeLessThan(pMed.cc72Value);
+    expect(pMed.cc72Value).toBeLessThanOrEqual(pLong.cc72Value);
+    expect(pLong.cc72Value).toBeLessThanOrEqual(pMax.cc72Value);
+    expect(pShort.fallbackMultiplier).toBeLessThan(pMed.fallbackMultiplier);
+    expect(pMed.fallbackMultiplier).toBeLessThan(pLong.fallbackMultiplier);
+
+    // Sustained instruments (e.g. flute, violin, electric guitar) never delay noteOff
+    const fShort = getSustainReleaseParams(20, 'flute');
+    const fMed = getSustainReleaseParams(55, 'flute');
+    const fLong = getSustainReleaseParams(85, 'flute');
+    expect(fMed.profile).toBe('sustained');
+    expect(fShort.holdDelayMs).toBe(0);
+    expect(fMed.holdDelayMs).toBe(0);
+    expect(fLong.holdDelayMs).toBe(0);
+    expect(fShort.cc72Value).toBeLessThan(fMed.cc72Value);
+    expect(fMed.cc72Value).toBeLessThan(fLong.cc72Value);
+
+    // Harp avoids runaway release boost
+    const hMed = getSustainReleaseParams(55, 'harp');
+    const hMax = getSustainReleaseParams(100, 'harp');
+    expect(hMed.profile).toBe('harp');
+    expect(hMed.cc72Value).toBe(64);
+    expect(hMax.cc72Value).toBeLessThanOrEqual(124);
+    expect(hMax.holdDelayMs).toBeLessThan(pMax.holdDelayMs);
+
+    // Unpitched percussion stays neutral
+    const dMax = getSustainReleaseParams(100, 'snare_drum');
+    expect(dMax.profile).toBe('percussion');
+    expect(dMax.holdDelayMs).toBe(0);
+    expect(dMax.cc72Value).toBe(64);
+
+    // Convenience wrappers & external MIDI CC72 helper
+    expect(getSustainReleaseCc72('short', 'piano')).toBe(pShort.cc72Value);
+    expect(getSustainReleaseFallbackMultiplier('long', 'piano')).toBe(pLong.fallbackMultiplier);
     expect(cc72ToFallbackReleaseMultiplier(64)).toBe(1.0);
     expect(cc72ToFallbackReleaseMultiplier(0)).toBeLessThan(1.0);
     expect(cc72ToFallbackReleaseMultiplier(127)).toBeGreaterThan(1.0);
@@ -319,42 +388,49 @@ describe('RoomManager', () => {
     }
   });
 
-  it('tracks per-member sustainRelease preset on join, updates cleanly, and shares with late joiners', () => {
+  it('tracks per-member continuous sustainRelease level on join, migrates legacy presets, and shares with late joiners', () => {
     const rm = new RoomManager();
     const created = rm.createRoom({ name: '延音同步測試室' });
     if (!created.ok) throw new Error('expected room');
     const code = created.room.code;
 
-    // Default when omitted -> medium
+    // Default when omitted -> 55 (medium)
     const p1 = rm.joinRoom('p1', { code, nickname: '鋼琴手' });
     expect(p1.ok).toBe(true);
     if (!p1.ok) return;
-    expect(p1.member.sustainRelease).toBe('medium');
+    expect(p1.member.sustainRelease).toBe(55);
 
-    // Explicit preset on join -> long
+    // Legacy preset on join -> normalized to 85
     const p2 = rm.joinRoom('p2', { code, nickname: '豎琴手', sustainRelease: 'long' });
     expect(p2.ok).toBe(true);
     if (!p2.ok) return;
-    expect(p2.member.sustainRelease).toBe('long');
+    expect(p2.member.sustainRelease).toBe(85);
 
     // Redundant update returns null (no broadcast spam)
+    expect(rm.setSustainRelease(code, 'p1', 55)).toBeNull();
     expect(rm.setSustainRelease(code, 'p1', 'medium')).toBeNull();
 
-    // Valid update returns updated MemberState
-    const updated = rm.setSustainRelease(code, 'p1', 'short');
+    // Valid continuous update returns updated MemberState
+    const updated = rm.setSustainRelease(code, 'p1', 72);
     expect(updated).not.toBeNull();
-    expect(updated?.sustainRelease).toBe('short');
+    expect(updated?.sustainRelease).toBe(72);
 
-    // Invalid preset ignored
+    // Legacy preset update also works seamlessly
+    const updatedPreset = rm.setSustainRelease(code, 'p1', 'short');
+    expect(updatedPreset?.sustainRelease).toBe(20);
+
+    // Invalid values ignored
     expect(rm.setSustainRelease(code, 'p1', 'invalid' as 'short')).toBeNull();
+    expect(rm.setSustainRelease(code, 'p1', -5)).toBeNull();
+    expect(rm.setSustainRelease(code, 'p1', 120)).toBeNull();
 
-    // Late joiner receives current presets for all existing members
+    // Late joiner receives current numeric levels for all existing members
     const p3 = rm.joinRoom('p3', { code, nickname: '新聽眾', role: 'listener' });
     expect(p3.ok).toBe(true);
     if (!p3.ok) return;
     const byId = new Map(p3.state.members.map((m) => [m.id, m]));
-    expect(byId.get('p1')?.sustainRelease).toBe('short');
-    expect(byId.get('p2')?.sustainRelease).toBe('long');
-    expect(byId.get('p3')?.sustainRelease).toBe('medium');
+    expect(byId.get('p1')?.sustainRelease).toBe(20);
+    expect(byId.get('p2')?.sustainRelease).toBe(85);
+    expect(byId.get('p3')?.sustainRelease).toBe(55);
   });
 });

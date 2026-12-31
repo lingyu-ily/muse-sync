@@ -6,8 +6,8 @@ import {
   getInstrument,
   getLoopBoundsMs,
   isValidInstrumentId,
-  isValidSustainReleasePreset,
-  normalizeSustainReleasePreset,
+  isValidSustainRelease,
+  normalizeSustainRelease,
   type ChatMessage,
   type CountInState,
   type FfxivInstrumentId,
@@ -25,7 +25,8 @@ import {
   type RoomSoundFontState,
   type RoomSummary,
   type ScoreTransportCommand,
-  type SustainReleasePreset,
+  type SustainReleaseInput,
+  type SustainReleaseLevel,
 } from '@muse-sync/shared';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -61,7 +62,7 @@ export interface JoinRoomInput {
   nickname: string;
   password?: string;
   instrument?: FfxivInstrumentId;
-  sustainRelease?: SustainReleasePreset;
+  sustainRelease?: SustainReleaseInput;
   role?: MemberRole;
 }
 
@@ -331,7 +332,7 @@ export class RoomManager {
     const isHost = room.members.size === 0;
     const instrument: FfxivInstrumentId =
       input.instrument && isValidInstrumentId(input.instrument) ? input.instrument : 'harp';
-    const sustainRelease: SustainReleasePreset = normalizeSustainReleasePreset(input.sustainRelease);
+    const sustainRelease: SustainReleaseLevel = normalizeSustainRelease(input.sustainRelease);
     const role: MemberRole = input.role === 'listener' ? 'listener' : 'performer';
     const color = MEMBER_COLORS[room.nextColorIndex % MEMBER_COLORS.length];
     room.nextColorIndex++;
@@ -468,18 +469,19 @@ export class RoomManager {
   setSustainRelease(
     codeRaw: string,
     memberId: string,
-    sustainRelease: SustainReleasePreset
+    sustainRelease: SustainReleaseInput
   ): MemberState | null {
-    if (!isValidSustainReleasePreset(sustainRelease)) return null;
+    if (!isValidSustainRelease(sustainRelease)) return null;
+    const normalized = normalizeSustainRelease(sustainRelease);
     const room = this.rooms.get(codeRaw.trim().toUpperCase());
     const member = room?.members.get(memberId);
     if (!room || !member) return null;
 
-    if (member.sustainRelease === sustainRelease) {
+    if (member.sustainRelease === normalized) {
       return null;
     }
 
-    member.sustainRelease = sustainRelease;
+    member.sustainRelease = normalized;
     return member;
   }
 

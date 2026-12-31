@@ -1,7 +1,11 @@
+import type { CSSProperties } from 'react';
 import {
+  MAX_SUSTAIN_RELEASE_LEVEL,
+  MIN_SUSTAIN_RELEASE_LEVEL,
   SUSTAIN_RELEASE_OPTIONS,
-  getSustainReleaseOption,
-  type SustainReleasePreset,
+  formatSustainReleaseStatus,
+  getMatchingSustainPreset,
+  type SustainReleaseLevel,
   type VelocityConfig,
   type VelocityCurve,
 } from '@muse-sync/shared';
@@ -26,13 +30,13 @@ interface InputControlsProps {
   keybindings: KeybindingConfig;
   baseOctave: number;
   transpose: number;
-  sustainRelease: SustainReleasePreset;
+  sustainRelease: SustainReleaseLevel;
   sustainActive: boolean;
   onSelectMidiDevice: (id: string) => void;
   onSelectMidiChannel: (ch: number) => void;
   onChangeVelocity: (patch: Partial<VelocityConfig>) => void;
   onToggleFfxivRange: (enabled: boolean) => void;
-  onChangeSustainRelease: (preset: SustainReleasePreset) => void;
+  onChangeSustainRelease: (level: SustainReleaseLevel) => void;
   onChangeKeyboardLayout: (mode: KeyboardLayoutMode) => void;
   onOpenKeybindingModal: () => void;
   onChangeOctave: (oct: number) => void;
@@ -220,34 +224,76 @@ export function InputControls(props: InputControlsProps) {
           </button>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex items-center justify-between text-[11px] text-eorzea-muted">
-            <span>延音設定 (Release)</span>
-            <span className="font-medium text-eorzea-goldBright">
-              {getSustainReleaseOption(sustainRelease).descriptionZh}
+            <label htmlFor="sustain-release-slider" className="cursor-pointer">
+              延音設定 (Release)
+            </label>
+            <span className="tabular-nums font-medium text-eorzea-goldBright">
+              {formatSustainReleaseStatus(sustainRelease)}
             </span>
           </div>
+
           <div
             role="radiogroup"
-            aria-label="延音設定"
+            aria-label="延音預設檔位"
             className="grid grid-cols-3 rounded border border-eorzea-border bg-eorzea-bg/60 p-0.5"
           >
-            {SUSTAIN_RELEASE_OPTIONS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                role="radio"
-                aria-checked={sustainRelease === option.id}
-                onClick={() => onChangeSustainRelease(option.id)}
-                className={`rounded py-1 text-[11px] font-medium transition-colors duration-150 ${
-                  sustainRelease === option.id
-                    ? 'bg-eorzea-gold/25 text-eorzea-goldBright'
-                    : 'text-eorzea-muted hover:text-eorzea-ivory'
-                }`}
-              >
-                {option.labelZh}
-              </button>
-            ))}
+            {SUSTAIN_RELEASE_OPTIONS.map((option) => {
+              const isSelected = getMatchingSustainPreset(sustainRelease) === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => onChangeSustainRelease(option.level)}
+                  className={`rounded py-1 text-[11px] font-medium transition-colors duration-150 ${
+                    isSelected
+                      ? 'bg-eorzea-gold/25 text-eorzea-goldBright'
+                      : 'text-eorzea-muted hover:text-eorzea-ivory'
+                  }`}
+                >
+                  {option.labelZh}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-0.5 pt-0.5">
+            <div className="relative flex items-center">
+              <input
+                id="sustain-release-slider"
+                type="range"
+                min={MIN_SUSTAIN_RELEASE_LEVEL}
+                max={MAX_SUSTAIN_RELEASE_LEVEL}
+                step={1}
+                value={sustainRelease}
+                aria-label="延音長度微調"
+                aria-valuetext={formatSustainReleaseStatus(sustainRelease)}
+                onChange={(e) => onChangeSustainRelease(Number(e.target.value))}
+                style={{ '--slider-pct': `${sustainRelease}%` } as CSSProperties}
+                className="sustain-slider"
+              />
+            </div>
+
+            <div className="relative h-3.5 text-[10px] text-eorzea-muted/80 tabular-nums">
+              <span className="absolute left-0 top-0">0%</span>
+              {SUSTAIN_RELEASE_OPTIONS.map((opt) => {
+                const isMatched = sustainRelease === opt.level;
+                return (
+                  <span
+                    key={opt.id}
+                    aria-hidden="true"
+                    style={{ left: `calc(7px + (100% - 14px) * ${opt.level / 100})` }}
+                    className={`pointer-events-none absolute top-0.5 h-1.5 w-px -translate-x-1/2 transition-colors duration-150 ${
+                      isMatched ? 'bg-eorzea-goldBright' : 'bg-eorzea-goldDim/70'
+                    }`}
+                  />
+                );
+              })}
+              <span className="absolute right-0 top-0">100%</span>
+            </div>
           </div>
         </div>
 
