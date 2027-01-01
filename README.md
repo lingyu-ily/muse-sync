@@ -14,7 +14,7 @@
   - 免註冊訪客暱稱制，支援公開房間大廳、房間代碼與邀請連結直連、私密密碼房、人數上限（2–16，預設 8）、房主管理（鎖房、踢人、轉移房主）與演奏者／聽眾切換。
   - **合奏準備確認 (Ready Check)**、**倒數預備拍 (Count-in)**、**伺服器校時共用節拍器**、以及各成員延遲 (ms) 顯示。
 - **樂譜上傳與多人同步跟彈**：
-  - 支援上傳 `.mid` / `.midi`、`.musicxml` / `.mxl` 與 **`.pdf` 樂譜**（單一 Docker 容器內建 **Audiveris** OMR 自動辨識轉為可互動音符）；房間內採暫存曲單制，房主可選擇開放全員上傳與控播。
+  - 支援上傳 `.mid` / `.midi`、`.musicxml` / `.mxl`、**`.pdf` 樂譜（五線譜 Audiveris ＋ 簡譜 PyMuPDF/OpenCV 雙引擎離線自動分流）**、**簡譜圖片（`.png` / `.jpg` / `.webp`）** 與 **純文字簡譜匯入**；簡譜辨識完成後支援**左右對照原譜快速校正**（調整調號／拍號／BPM 與微調音符文字並即時同步全房）；房間內採暫存曲單制，房主可選擇開放全員上傳與控播。
   - **三種即時顯示模式**：60fps **瀑布式音符**（支援一鍵「專注模式」收合左右側欄，全寬精準對齊 61/88 鍵虛擬鋼琴）、**五線譜**（VexFlow 自動單譜表／鋼琴大譜表，支援暗底／象牙譜紙切換）、**簡譜**（支援固定調 `1=C` 與首調自動／手動移調）。
   - **自由分軌、本地伴奏與彈一步走一步 (Wait Mode)**：成員各自認領音軌，未選音軌可透過本地 SoundFont 播放原曲伴奏；提供**個人步進練習**（可一鍵對齊房間）與房主可啟動的**全房共等合奏模式**，完整相容 FFXIV 3 八度限制自動摺疊、A–B 小節循環、調速（25%–150%）與開播預備拍。
 - **聊天室、獨立混音與本地錄音**：
@@ -55,12 +55,12 @@ npm start
 docker compose up -d --build
 ```
 
-- Docker 映像基於 `node:22-bookworm-slim`，直接內建 OpenJDK 21 與 **Audiveris** CLI，開箱即支援 `.pdf` 樂譜光學辨識（建議容器記憶體 ≥ 1.5GB）。
-- 可透過環境變數調整 `OMR_ENABLED`、`OMR_TIMEOUT_MS`、`OMR_MAX_PAGES`、`OMR_CONCURRENCY`。
+- Docker 映像基於 `node:22-bookworm-slim`，直接內建 OpenJDK 21 + **Audiveris**（五線譜）與輕量 Python 3 虛擬環境（`PyMuPDF` + `opencv-python-headless` + `numpy`，簡譜 PDF／圖片離線辨識），開箱即支援五線譜與簡譜辨識（建議容器記憶體 ≥ 1.5GB）。
+- 可透過環境變數調整 `OMR_ENABLED`、`JIANPU_OMR_ENABLED`、`OMR_TIMEOUT_MS`、`OMR_MAX_PAGES`、`OMR_CONCURRENCY`、`OMR_PREVIEW_MAX_PER_SCORE_MB`、`OMR_PREVIEW_MAX_TOTAL_MB`。
 - 可透過建置參數 `SOUNDFONT_PACK`（`lite` / `core` / `full`）與執行環境變數 `SOUNDFONT_ON_DEMAND`（`true` / `false`）控制預載與按需下載策略。
 - 放入 `./soundfonts/` 掛載目錄的任何 `.sf2` / `.sf3` 檔案會自動偵測並出現在音色庫清單中（若放入 `default.sf2` 亦可相容覆蓋）。
 
-> **本機開發 PDF OMR 提示**：本機執行 `npm run dev` 時，若系統已安裝 Audiveris，可設定 `AUDIVERIS_CMD=/path/to/Audiveris` 啟用 PDF 辨識；未安裝時 `.mid` / `.midi` / `.musicxml` / `.mxl` 仍可 100% 正常使用。
+> **本機開發 PDF／簡譜 OMR 提示**：本機執行 `npm run dev` 時，若已安裝 Audiveris 可設定 `AUDIVERIS_CMD=/path/to/Audiveris` 啟用五線譜 PDF 辨識；若本機 Python 安裝 `pip install pymupdf opencv-python-headless numpy`（或設定 `JIANPU_PYTHON_CMD`）即可啟用離線簡譜 PDF／圖片辨識；未安裝時 `.mid` / `.midi` / `.musicxml` / `.mxl` 與**純文字簡譜匯入**仍可 100% 正常使用。
 
 ---
 

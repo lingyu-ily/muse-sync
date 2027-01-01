@@ -25,12 +25,15 @@ FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 
 ARG INSTALL_AUDIVERIS="true"
+ARG INSTALL_JIANPU_OMR="true"
 ARG AUDIVERIS_DEB_URL=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       jq \
+      python3 \
+      python3-venv \
       tesseract-ocr \
       tesseract-ocr-eng \
       libfreetype6 \
@@ -38,6 +41,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxi6 \
       libxrender1 \
       libxtst6 \
+      libglib2.0-0 \
+    && if [ "$INSTALL_JIANPU_OMR" = "true" ]; then \
+         echo "[Muse-Sync] Installing offline Python Jianpu OMR environment"; \
+         python3 -m venv /opt/jianpu-omr-venv \
+         && /opt/jianpu-omr-venv/bin/pip install --no-cache-dir pymupdf opencv-python-headless numpy; \
+       fi \
     && if [ "$INSTALL_AUDIVERIS" = "true" ]; then \
          ARCH="$(dpkg --print-architecture)"; \
          if [ "$ARCH" = "amd64" ]; then \
@@ -69,7 +78,9 @@ ENV MAX_ROOMS=100
 ENV DEFAULT_MAX_PLAYERS=8
 ENV SOUNDFONT_ON_DEMAND=true
 ENV AUDIVERIS_CMD=/opt/audiveris/bin/Audiveris
+ENV JIANPU_PYTHON_CMD=/opt/jianpu-omr-venv/bin/python3
 ENV OMR_ENABLED=true
+ENV JIANPU_OMR_ENABLED=true
 ENV OMR_TIMEOUT_MS=180000
 ENV OMR_MAX_PAGES=20
 ENV OMR_CONCURRENCY=1
@@ -83,6 +94,7 @@ RUN npm install --omit=dev --workspace=@muse-sync/shared --workspace=@muse-sync/
 
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/server/dist ./server/dist
+COPY --from=builder /app/server/omr ./server/omr
 COPY --from=builder /app/server/assets ./server/assets
 COPY --from=builder /app/server/public ./server/public
 COPY --from=builder /app/client/dist ./client/dist

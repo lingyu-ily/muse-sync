@@ -1,6 +1,7 @@
 import type { FfxivInstrumentId } from './instruments.js';
 
-export type ScoreSourceFormat = 'midi' | 'pdf' | 'musicxml' | 'mxl';
+export type ScoreSourceFormat = 'midi' | 'pdf' | 'musicxml' | 'mxl' | 'image' | 'jianpu_text';
+export type PdfOmrMode = 'auto' | 'staff' | 'jianpu';
 export type ScoreStatus = 'parsing' | 'ready' | 'error';
 export type ScorePlaybackMode = 'sync' | 'room_wait';
 export type ScoreViewMode = 'waterfall' | 'staff' | 'jianpu';
@@ -92,6 +93,14 @@ export interface ParsedScore {
   tracks: ScoreTrack[];
 }
 
+export interface JianpuMetadataSummary {
+  keyLabel: string;
+  timeSignature: string;
+  bpm: number;
+  trackCount: number;
+  warnings: string[];
+}
+
 export interface RoomScoreItem {
   id: string;
   title: string;
@@ -105,6 +114,14 @@ export interface RoomScoreItem {
   durationMs: number;
   totalMeasures: number;
   trackCount: number;
+  /** Monotonic version incremented whenever a Jianpu quick-correction is saved */
+  revision?: number;
+  /** True when editable Jianpu IR text is available for this item */
+  hasJianpuSource?: boolean;
+  /** Number of server-cached compressed preview pages for side-by-side correction */
+  previewPageCount?: number;
+  /** Detected/configured Jianpu header summary for quick display */
+  jianpuSummary?: JianpuMetadataSummary;
 }
 
 export interface RoomScorePlaybackState {
@@ -177,8 +194,16 @@ export type ScoreTransportCommand =
   | { action: 'set_count_in'; countInBeforePlay: boolean }
   | { action: 'set_step'; stepIndex: number };
 
+export interface OmrEngineStatus {
+  available: boolean;
+  engine: string;
+  reason?: string;
+}
+
 export interface OmrHealthStatus {
   available: boolean;
   engine: string;
   reason?: string;
+  staff?: OmrEngineStatus;
+  jianpu?: OmrEngineStatus;
 }

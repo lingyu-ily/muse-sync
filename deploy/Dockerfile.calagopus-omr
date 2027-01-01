@@ -14,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       jq \
+      python3 \
+      python3-venv \
       tesseract-ocr \
       tesseract-ocr-eng \
       libfreetype6 \
@@ -21,6 +23,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxi6 \
       libxrender1 \
       libxtst6 \
+      libglib2.0-0 \
+    && echo "[Muse-Sync] Installing offline Python Jianpu OMR environment" \
+    && python3 -m venv /opt/jianpu-omr-venv \
+    && /opt/jianpu-omr-venv/bin/pip install --no-cache-dir pymupdf opencv-python-headless numpy \
+    && chmod -R a+rX /opt/jianpu-omr-venv \
     && ARCH="$(dpkg --print-architecture)" \
     && if [ "$ARCH" != "amd64" ]; then \
          echo "[Muse-Sync] Error: Prebuilt Audiveris .deb is amd64-only (detected $ARCH)" >&2; \
@@ -51,7 +58,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ENV AUDIVERIS_CMD=/opt/audiveris/bin/Audiveris
+ENV JIANPU_PYTHON_CMD=/opt/jianpu-omr-venv/bin/python3
 ENV OMR_ENABLED=true
+ENV JIANPU_OMR_ENABLED=true
 ENV OMR_TIMEOUT_MS=180000
 ENV OMR_MAX_PAGES=20
 ENV OMR_CONCURRENCY=1

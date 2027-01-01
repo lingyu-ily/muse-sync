@@ -6,8 +6,15 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer } from 'ws';
-import type { RoomScoreItem, ScoreSourceFormat, ServerMessage } from '@muse-sync/shared';
+import {
+  parseJianpuText,
+  type PdfOmrMode,
+  type RoomScoreItem,
+  type ScoreSourceFormat,
+  type ServerMessage,
+} from '@muse-sync/shared';
 import { RoomManager } from './roomManager.js';
+import { jianpuPreviewCache } from './score/jianpuPreviewCache.js';
 import { parseMidiBuffer } from './score/midiParser.js';
 import { parseMusicXmlBuffer } from './score/musicXmlParser.js';
 import { omrService } from './score/omrService.js';
@@ -51,6 +58,12 @@ const roomManager = new RoomManager({
   onReadyCheckExpired: (code, readyCheck, sysMsg) => {
     broadcastRef?.(code, { type: 'ensemble:ready_check', readyCheck });
     broadcastRef?.(code, { type: 'chat:message', message: sysMsg });
+  },
+  onScoreRemoved: (_code, scoreId) => {
+    jianpuPreviewCache.evictScore(scoreId);
+  },
+  onRoomRemoved: (code) => {
+    jianpuPreviewCache.evictRoom(code);
   },
 });
 roomManager.startCleanupLoop();
@@ -145,13 +158,26 @@ const scoreUpload = multer({
   limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB max (PDFs); MIDI/MusicXML checked below
 });
 
-function detectScoreFormat(filename: string): ScoreSourceFormat | null {
+function detectScoreFormat(filename: string): 'midi' | 'pdf' | 'musicxml' | 'mxl' | 'image' | null {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.mid') || lower.endsWith('.midi')) return 'midi';
   if (lower.endsWith('.pdf')) return 'pdf';
   if (lower.endsWith('.mxl')) return 'mxl';
   if (lower.endsWith('.musicxml') || lower.endsWith('.xml')) return 'musicxml';
+  if (
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp')
+  ) {
+    return 'image';
+  }
   return null;
+}
+
+function normalizeOmrMode(raw: unknown): PdfOmrMode {
+  if (raw === 'staff' || raw === 'jianpu' || raw === 'auto') return raw;
+  return 'auto';
 }
 
 function resolveUploadedFilename(reqBodyOriginalName: unknown, multerOriginalName?: string): string {
@@ -198,12 +224,12 @@ app.post('/api/rooms/:code/scores', (req, res) => {
     if (!format) {
       res.status(400).json({
         code: 'UNSUPPORTED_FORMAT',
-        message: '不支援的格式，請上傳 .mid / .midi / .pdf / .musicxml / .mxl',
+        message: '不支援的格式，請上傳 .mid / .midi / .musicxml / .mxl / .pdf / .png / .jpg / .webp',
       });
       return;
     }
 
-    if (format !== 'pdf' && file.buffer.length > 2 * 1024 * 1024) {
+    if (format !== 'pdf' && format !== 'image' && file.buffer.length > 2 * 1024 * 1024) {
       res.status(400).json({ code: 'FILE_TOO_LARGE', message: 'MIDI / MusicXML 單檔上限為 2MB' });
       return;
     }
@@ -212,12 +238,38 @@ app.post('/api/rooms/:code/scores', (req, res) => {
     const rawBaseTitle = cleanScoreLabel(path.basename(decodedName, path.extname(decodedName)));
     const baseTitle = truncateGraphemeSafe(rawBaseTitle, 60) || '未命名樂譜';
 
-    if (format === 'pdf') {
+    if (format === 'pdf' || format === 'image') {
       const omrStatus = omrService.getStatus();
+      const omrMode: PdfOmrMode = format === 'image' ? 'jianpu' : normalizeOmrMode(req.body?.omrMode);
+      const staffAvail = Boolean(omrStatus.staff?.available);
+      const jianpuAvail = Boolean(omrStatus.jianpu?.available);
+
+      if (format === 'image' && !jianpuAvail) {
+        res.status(503).json({
+          code: 'OMR_UNAVAILABLE',
+          message:
+            omrStatus.jianpu?.reason || '伺服器未啟用簡譜圖片辨識引擎，請改用純文字簡譜匯入',
+        });
+        return;
+      }
+      if (omrMode === 'staff' && !staffAvail) {
+        res.status(503).json({
+          code: 'OMR_UNAVAILABLE',
+          message: omrStatus.staff?.reason || '伺服器未啟用五線譜 Audiveris 辨識引擎',
+        });
+        return;
+      }
+      if (omrMode === 'jianpu' && !jianpuAvail) {
+        res.status(503).json({
+          code: 'OMR_UNAVAILABLE',
+          message: omrStatus.jianpu?.reason || '伺服器未啟用簡譜辨識引擎，請改用純文字簡譜匯入',
+        });
+        return;
+      }
       if (!omrStatus.available) {
         res.status(503).json({
           code: 'OMR_UNAVAILABLE',
-          message: omrStatus.reason || '伺服器未啟用 PDF OMR 辨識引擎，請改上傳 .mid 或 .musicxml',
+          message: omrStatus.reason || '伺服器未啟用 PDF/圖片 OMR 辨識引擎，請改上傳 MIDI/MusicXML 或純文字簡譜',
         });
         return;
       }
@@ -225,15 +277,23 @@ app.post('/api/rooms/:code/scores', (req, res) => {
       const pendingItem: RoomScoreItem = {
         id: scoreId,
         title: baseTitle,
-        sourceFormat: 'pdf',
+        sourceFormat: format,
         status: 'parsing',
-        progressText: '正在準備 PDF OMR 辨識...',
+        progressText:
+          format === 'image'
+            ? '正在準備簡譜圖片辨識...'
+            : omrMode === 'jianpu'
+              ? '正在準備簡譜 PDF 辨識...'
+              : omrMode === 'staff'
+                ? '正在準備五線譜 PDF 辨識...'
+                : '正在準備 PDF 自動辨識...',
         uploadedById: member.id,
         uploadedByName: member.nickname,
         uploadedAt: Date.now(),
         durationMs: 0,
         totalMeasures: 0,
         trackCount: 0,
+        revision: 1,
       };
 
       const added = roomManager.addScoreItem(code, member.id, pendingItem, null);
@@ -246,21 +306,40 @@ app.post('/api/rooms/:code/scores', (req, res) => {
       broadcastRef?.(code, { type: 'chat:message', message: added.systemMessage });
       res.status(202).json({ item: pendingItem });
 
-      // Run Audiveris OMR asynchronously and push live updates to the room
-      const pdfBuf = Buffer.from(file.buffer);
-      void omrService
-        .convertPdfToScore(pdfBuf, baseTitle, scoreId, (progressText) => {
-          const updated = roomManager.updateScoreItemStatus(code, scoreId, { progressText });
-          if (updated) {
-            broadcastRef?.(code, { type: 'score:item_updated', item: updated.item });
+      const fileBuf = Buffer.from(file.buffer);
+      const imageExt = path.extname(decodedName).toLowerCase() || '.png';
+      const onProgress = (progressText: string) => {
+        const updated = roomManager.updateScoreItemStatus(code, scoreId, { progressText });
+        if (updated) {
+          broadcastRef?.(code, { type: 'score:item_updated', item: updated.item });
+        }
+      };
+
+      const jobPromise =
+        format === 'image'
+          ? omrService.convertImageToScore(fileBuf, imageExt, baseTitle, scoreId, onProgress)
+          : omrService.convertPdfToScore(fileBuf, baseTitle, scoreId, omrMode, onProgress);
+
+      void jobPromise
+        .then((result) => {
+          let previewPageCount = 0;
+          if (result.previewPages && result.previewPages.length > 0) {
+            previewPageCount = jianpuPreviewCache.set(code, scoreId, result.previewPages);
           }
-        })
-        .then((parsedScore) => {
+
           const updated = roomManager.updateScoreItemStatus(
             code,
             scoreId,
-            { status: 'ready', progressText: undefined, errorMessage: undefined },
-            parsedScore
+            {
+              status: 'ready',
+              progressText: undefined,
+              errorMessage: undefined,
+              hasJianpuSource: Boolean(result.jianpuText),
+              previewPageCount: previewPageCount > 0 ? previewPageCount : undefined,
+              jianpuSummary: result.jianpuSummary,
+            },
+            result.score,
+            result.jianpuText ?? null
           );
           if (updated) {
             broadcastRef?.(code, { type: 'score:state', score: updated.scoreState });
@@ -270,7 +349,7 @@ app.post('/api/rooms/:code/scores', (req, res) => {
           }
         })
         .catch((err) => {
-          const msg = err instanceof Error ? err.message : 'PDF 辨識失敗';
+          const msg = err instanceof Error ? err.message : '樂譜辨識失敗';
           const updated = roomManager.updateScoreItemStatus(code, scoreId, {
             status: 'error',
             progressText: undefined,
@@ -324,6 +403,79 @@ app.post('/api/rooms/:code/scores', (req, res) => {
   });
 });
 
+const jianpuJsonBody = express.json({ limit: '256kb' });
+
+app.post('/api/rooms/:code/scores/jianpu-text', jianpuJsonBody, (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const body = (req.body ?? {}) as { title?: string; text?: string; memberId?: string };
+  const memberId = String(req.header('x-member-id') || body.memberId || '').trim();
+  const member = roomManager.getMember(code, memberId);
+  if (!member) {
+    res.status(403).json({ code: 'NOT_IN_ROOM', message: '請先加入房間後再匯入簡譜' });
+    return;
+  }
+  if (!roomManager.canControlScore(code, memberId)) {
+    res.status(403).json({ code: 'FORBIDDEN', message: '目前僅限房主上傳樂譜' });
+    return;
+  }
+
+  const rawText = typeof body.text === 'string' ? body.text : '';
+  if (!rawText.trim()) {
+    res.status(400).json({ code: 'EMPTY_TEXT', message: '請輸入簡譜內容' });
+    return;
+  }
+
+  const scoreId = crypto.randomUUID();
+  const fallbackTitle =
+    truncateGraphemeSafe(cleanScoreLabel(typeof body.title === 'string' ? body.title : ''), 60) ||
+    '純文字簡譜';
+
+  try {
+    const parsed = parseJianpuText(rawText, {
+      id: scoreId,
+      fallbackTitle,
+      sourceFormat: 'jianpu_text',
+    });
+
+    const readyItem: RoomScoreItem = {
+      id: scoreId,
+      title: parsed.score.title,
+      sourceFormat: 'jianpu_text',
+      status: 'ready',
+      uploadedById: member.id,
+      uploadedByName: member.nickname,
+      uploadedAt: Date.now(),
+      durationMs: parsed.score.durationMs,
+      totalMeasures: parsed.score.totalMeasures,
+      trackCount: parsed.score.tracks.length,
+      revision: 1,
+      hasJianpuSource: true,
+      jianpuSummary: parsed.summary,
+    };
+
+    const added = roomManager.addScoreItem(
+      code,
+      member.id,
+      readyItem,
+      parsed.score,
+      parsed.normalizedText
+    );
+    if (!added.ok) {
+      res.status(400).json({ code: added.code, message: added.message });
+      return;
+    }
+
+    broadcastRef?.(code, { type: 'score:state', score: added.scoreState });
+    broadcastRef?.(code, { type: 'chat:message', message: added.systemMessage });
+    res.status(201).json({ item: readyItem });
+  } catch (err) {
+    res.status(400).json({
+      code: 'PARSE_ERROR',
+      message: err instanceof Error ? err.message : '無法解析此簡譜文字',
+    });
+  }
+});
+
 app.get('/api/rooms/:code/scores/:scoreId', (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
   const scoreId = String(req.params.scoreId || '').trim();
@@ -333,6 +485,106 @@ app.get('/api/rooms/:code/scores/:scoreId', (req, res) => {
     return;
   }
   res.json({ score: parsed });
+});
+
+app.get('/api/rooms/:code/scores/:scoreId/jianpu', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const scoreId = String(req.params.scoreId || '').trim();
+  const source = roomManager.getScoreJianpuSource(code, scoreId);
+  if (!source) {
+    res.status(404).json({ code: 'JIANPU_SOURCE_NOT_FOUND', message: '此樂譜沒有可編輯的簡譜來源資料' });
+    return;
+  }
+  const previewPageCount = jianpuPreviewCache.getPageCount(code, scoreId);
+  res.json({
+    scoreId,
+    title: source.item.title,
+    revision: source.item.revision ?? 1,
+    jianpuText: source.jianpuText,
+    summary: source.item.jianpuSummary ?? null,
+    previewPageCount,
+  });
+});
+
+app.get('/api/rooms/:code/scores/:scoreId/preview/:pageIndex', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const scoreId = String(req.params.scoreId || '').trim();
+  const pageIndex = Number(req.params.pageIndex);
+  if (!Number.isInteger(pageIndex) || pageIndex < 0) {
+    res.status(400).json({ code: 'INVALID_PAGE', message: '無效的頁碼' });
+    return;
+  }
+  const page = jianpuPreviewCache.getPage(code, scoreId, pageIndex);
+  if (!page) {
+    res.status(404).json({ code: 'PREVIEW_NOT_FOUND', message: '原譜預覽圖已過期或不存在' });
+    return;
+  }
+  res.setHeader('Content-Type', page.mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.send(page.data);
+});
+
+app.put('/api/rooms/:code/scores/:scoreId/jianpu', jianpuJsonBody, (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const scoreId = String(req.params.scoreId || '').trim();
+  const body = (req.body ?? {}) as { title?: string; text?: string; memberId?: string };
+  const memberId = String(req.header('x-member-id') || body.memberId || '').trim();
+  const member = roomManager.getMember(code, memberId);
+  if (!member) {
+    res.status(403).json({ code: 'NOT_IN_ROOM', message: '請先加入房間' });
+    return;
+  }
+  if (!roomManager.canControlScore(code, memberId)) {
+    res.status(403).json({ code: 'FORBIDDEN', message: '目前僅限房主校正樂譜' });
+    return;
+  }
+
+  const existing = roomManager.getScoreJianpuSource(code, scoreId);
+  if (!existing) {
+    res.status(404).json({ code: 'JIANPU_SOURCE_NOT_FOUND', message: '找不到可校正的簡譜來源' });
+    return;
+  }
+
+  const rawText = typeof body.text === 'string' ? body.text : '';
+  if (!rawText.trim()) {
+    res.status(400).json({ code: 'EMPTY_TEXT', message: '簡譜內容不可為空' });
+    return;
+  }
+
+  const fallbackTitle =
+    truncateGraphemeSafe(cleanScoreLabel(typeof body.title === 'string' ? body.title : existing.item.title), 60) ||
+    existing.item.title;
+
+  try {
+    const parsed = parseJianpuText(rawText, {
+      id: scoreId,
+      fallbackTitle,
+      sourceFormat: existing.item.sourceFormat,
+    });
+
+    const updated = roomManager.updateScoreFromJianpu(
+      code,
+      member.id,
+      scoreId,
+      parsed.normalizedText,
+      parsed.score,
+      parsed.summary
+    );
+
+    if (!updated.ok) {
+      res.status(400).json({ code: updated.code, message: updated.message });
+      return;
+    }
+
+    broadcastRef?.(code, { type: 'score:state', score: updated.scoreState });
+    broadcastRef?.(code, { type: 'chat:message', message: updated.systemMessage });
+    res.json({ item: updated.item });
+  } catch (err) {
+    res.status(400).json({
+      code: 'PARSE_ERROR',
+      message: err instanceof Error ? err.message : '簡譜語法解析失敗',
+    });
+  }
 });
 
 // ---------- Static SoundFonts ----------

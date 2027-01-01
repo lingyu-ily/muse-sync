@@ -121,6 +121,16 @@
       "field_type": "text"
     },
     {
+      "name": "Enable Offline Jianpu PDF/Image OMR",
+      "description": "是否啟用本機離線簡譜 PDF／圖片辨識（PyMuPDF + OpenCV，需搭配 OMR 映像）。",
+      "env_variable": "JIANPU_OMR_ENABLED",
+      "default_value": "true",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|in:true,false",
+      "field_type": "text"
+    },
+    {
       "name": "PDF OMR Max Pages",
       "description": "單份 PDF 樂譜允許辨識的最大頁數（1–100，預設 20）。",
       "env_variable": "OMR_MAX_PAGES",

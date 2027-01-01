@@ -24,6 +24,7 @@ import {
   Minimize2,
   Moon,
   Pause,
+  PencilLine,
   Play,
   RefreshCw,
   Repeat,
@@ -42,6 +43,7 @@ import {
   type PracticeMode,
 } from '../../score/followEngine.js';
 import { JIANPU_DENSITY_SPECS, type JianpuDensity } from '../../score/jianpuLayout.js';
+import { JianpuCorrectionModal } from './JianpuCorrectionModal.js';
 import { JianpuView } from './JianpuView.js';
 import { ScoreQueueDrawer } from './ScoreQueueDrawer.js';
 import { StaffView } from './StaffView.js';
@@ -206,7 +208,13 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
   const [jianpuDensity, setJianpuDensity] = useState<JianpuDensity>('comfortable');
   const [paperTheme, setPaperTheme] = useState<'dark' | 'parchment'>('dark');
   const [queueOpen, setQueueOpen] = useState(false);
+  const [editingJianpuScoreId, setEditingJianpuScoreId] = useState<string | null>(null);
   const [tracksExpanded, setTracksExpanded] = useState(true);
+
+  const activeQueueItem = useMemo(
+    () => scoreState.queue.find((q) => q.id === scoreState.activeScoreId) ?? null,
+    [scoreState.queue, scoreState.activeScoreId]
+  );
 
   // Local score audio preferences (remembered independently for ensemble/wait vs local preview)
   const [ensembleAudioMode, setEnsembleAudioMode] = useState<ScoreAudioMode>('unselected');
@@ -964,9 +972,21 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             </span>
           )}
 
+          {activeQueueItem?.hasJianpuSource && canControl && (
+            <button
+              type="button"
+              onClick={() => setEditingJianpuScoreId(activeQueueItem.id)}
+              title="快速校正此簡譜的調號、拍號、BPM 或音符文字"
+              className="flex items-center gap-1 rounded border border-eorzea-goldDim/70 bg-eorzea-gold/10 px-2 py-0.5 text-[11px] font-medium text-eorzea-goldBright transition-colors duration-150 hover:border-eorzea-gold hover:bg-eorzea-gold/20"
+            >
+              <PencilLine className="h-3 w-3" />
+              <span className="hidden sm:inline">校正簡譜</span>
+            </button>
+          )}
+
           {parsingItems.length > 0 && (
             <span className="truncate text-[11px] text-eorzea-aether">
-              PDF 辨識中：{parsingItems[0].progressText || parsingItems[0].title}
+              辨識中：{parsingItems[0].progressText || parsingItems[0].title}
             </span>
           )}
         </div>
@@ -1106,7 +1126,7 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             {loadingScore ? '正在載入房間樂譜...' : '上傳樂譜開始房間跟彈'}
           </h2>
           <p className="mt-1.5 max-w-md text-xs leading-relaxed text-eorzea-muted">
-            支援標準 MIDI（.mid / .midi）、MusicXML（.musicxml / .mxl）以及 PDF 樂譜（內建 Audiveris 自動辨識）。載入後可即時切換瀑布式、五線譜、簡譜與彈一步走一步模式。
+            支援標準 MIDI、MusicXML、PDF 五線譜／簡譜、簡譜圖片（PNG / JPG / WebP）與純文字簡譜匯入。載入後可即時切換瀑布式、五線譜、簡譜與彈一步走一步模式。
           </p>
           <button
             type="button"
@@ -1131,6 +1151,18 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             onSelectScore={onSelectScore}
             onRemoveScore={onRemoveScore}
             onToggleAllowAllControl={onToggleAllowAllControl}
+            onEditJianpu={(id) => {
+              setQueueOpen(false);
+              setEditingJianpuScoreId(id);
+            }}
+          />
+
+          <JianpuCorrectionModal
+            open={Boolean(editingJianpuScoreId)}
+            roomCode={roomCode}
+            selfId={selfId}
+            scoreId={editingJianpuScoreId}
+            onClose={() => setEditingJianpuScoreId(null)}
           />
         </div>
       ) : (
@@ -1742,6 +1774,18 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             onSelectScore={onSelectScore}
             onRemoveScore={onRemoveScore}
             onToggleAllowAllControl={onToggleAllowAllControl}
+            onEditJianpu={(id) => {
+              setQueueOpen(false);
+              setEditingJianpuScoreId(id);
+            }}
+          />
+
+          <JianpuCorrectionModal
+            open={Boolean(editingJianpuScoreId)}
+            roomCode={roomCode}
+            selfId={selfId}
+            scoreId={editingJianpuScoreId}
+            onClose={() => setEditingJianpuScoreId(null)}
           />
         </>
       )}

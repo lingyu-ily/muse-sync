@@ -12,6 +12,7 @@ import {
   type ChatMessage,
   type CountInState,
   type FfxivInstrumentId,
+  type JianpuMetadataSummary,
   type MemberRole,
   type MemberSoundFontSource,
   type MemberState,
@@ -99,6 +100,7 @@ interface InternalRoom {
   chatHistory: ChatMessage[];
   scoreQueue: RoomScoreItem[];
   scoreData: Map<string, ParsedScore>;
+  scoreJianpuText: Map<string, string>;
   scorePlayback: RoomScorePlaybackState;
   scoreTrackAssignments: Map<string, string[]>;
   soundfont: RoomSoundFontState;
@@ -113,6 +115,8 @@ export interface RoomManagerOptions {
   disconnectGraceMs?: number;
   onReadyCheckExpired?: (code: string, readyCheck: ReadyCheckState | null, sysMsg: ChatMessage) => void;
   onMemberGraceExpired?: (event: MemberGraceExpiredEvent) => void;
+  onScoreRemoved?: (code: string, scoreId: string) => void;
+  onRoomRemoved?: (code: string) => void;
 }
 
 function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
@@ -230,6 +234,8 @@ export class RoomManager {
   private readonly disconnectGraceMs: number;
   private readonly onReadyCheckExpired?: RoomManagerOptions['onReadyCheckExpired'];
   private onMemberGraceExpired?: RoomManagerOptions['onMemberGraceExpired'];
+  private readonly onScoreRemoved?: RoomManagerOptions['onScoreRemoved'];
+  private readonly onRoomRemoved?: RoomManagerOptions['onRoomRemoved'];
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: RoomManagerOptions = {}) {
@@ -238,6 +244,8 @@ export class RoomManager {
     this.disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS);
     this.onReadyCheckExpired = options.onReadyCheckExpired;
     this.onMemberGraceExpired = options.onMemberGraceExpired;
+    this.onScoreRemoved = options.onScoreRemoved;
+    this.onRoomRemoved = options.onRoomRemoved;
   }
 
   setOnMemberGraceExpired(callback?: (event: MemberGraceExpiredEvent) => void): void {
@@ -292,6 +300,7 @@ export class RoomManager {
       if (room.members.size === 0 && room.emptySince !== null && now - room.emptySince >= EMPTY_ROOM_TTL_MS) {
         this.clearRoomTimers(room);
         this.rooms.delete(code);
+        this.onRoomRemoved?.(code);
         removed++;
       }
     }
@@ -372,6 +381,7 @@ export class RoomManager {
       chatHistory: [],
       scoreQueue: [],
       scoreData: new Map(),
+      scoreJianpuText: new Map(),
       scorePlayback: createDefaultPlaybackState(),
       scoreTrackAssignments: new Map(),
       soundfont: createDefaultRoomSoundFontState(),
@@ -1341,11 +1351,24 @@ export class RoomManager {
     return room?.scoreData.get(scoreId) ?? null;
   }
 
+  getScoreJianpuSource(
+    codeRaw: string,
+    scoreId: string
+  ): { item: RoomScoreItem; jianpuText: string } | null {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    if (!room) return null;
+    const item = room.scoreQueue.find((s) => s.id === scoreId);
+    const jianpuText = room.scoreJianpuText.get(scoreId);
+    if (!item || jianpuText === undefined) return null;
+    return { item: { ...item }, jianpuText };
+  }
+
   addScoreItem(
     codeRaw: string,
     memberId: string,
     item: RoomScoreItem,
-    parsed: ParsedScore | null
+    parsed: ParsedScore | null,
+    jianpuText?: string | null
   ):
     | { ok: true; scoreState: RoomScoreState; systemMessage: ChatMessage }
     | { ok: false; code: string; message: string } {
@@ -1365,18 +1388,33 @@ export class RoomManager {
       };
     }
 
-    room.scoreQueue.push(item);
+    const storedItem: RoomScoreItem = {
+      ...item,
+      revision: item.revision ?? 1,
+      hasJianpuSource: item.hasJianpuSource ?? Boolean(jianpuText),
+    };
+    room.scoreQueue.push(storedItem);
     if (parsed) {
-      room.scoreData.set(item.id, parsed);
+      room.scoreData.set(storedItem.id, parsed);
+    }
+    if (typeof jianpuText === 'string' && jianpuText.length > 0) {
+      room.scoreJianpuText.set(storedItem.id, jianpuText);
     }
 
     // Auto-activate if no score is currently active and this score is ready
-    if (item.status === 'ready' && !room.scorePlayback.activeScoreId) {
-      this.activateScoreInternal(room, item.id);
+    if (storedItem.status === 'ready' && !room.scorePlayback.activeScoreId) {
+      this.activateScoreInternal(room, storedItem.id);
     }
 
-    const actionText = item.status === 'parsing' ? '上傳了 PDF 樂譜（正在 OMR 辨識中）' : '上傳了樂譜';
-    const systemMessage = this.makeSystemMessage(`${member.nickname} ${actionText}：「${item.title}」`);
+    const actionText =
+      storedItem.status === 'parsing'
+        ? storedItem.sourceFormat === 'image'
+          ? '上傳了簡譜圖片（正在辨識中）'
+          : '上傳了 PDF 樂譜（正在 OMR 辨識中）'
+        : storedItem.sourceFormat === 'jianpu_text'
+          ? '匯入了純文字簡譜'
+          : '上傳了樂譜';
+    const systemMessage = this.makeSystemMessage(`${member.nickname} ${actionText}：「${storedItem.title}」`);
     this.pushChat(room, systemMessage);
 
     return { ok: true, scoreState: this.toScoreState(room), systemMessage };
@@ -1386,7 +1424,8 @@ export class RoomManager {
     codeRaw: string,
     scoreId: string,
     patch: Partial<RoomScoreItem>,
-    parsed?: ParsedScore | null
+    parsed?: ParsedScore | null,
+    jianpuText?: string | null
   ): { item: RoomScoreItem; scoreState: RoomScoreState; systemMessage?: ChatMessage } | null {
     const room = this.rooms.get(codeRaw.trim().toUpperCase());
     if (!room) return null;
@@ -1400,6 +1439,11 @@ export class RoomManager {
       item.totalMeasures = parsed.totalMeasures;
       item.trackCount = parsed.tracks.length;
       if (parsed.title) item.title = parsed.title;
+      item.revision = item.revision ?? 1;
+    }
+    if (typeof jianpuText === 'string' && jianpuText.length > 0) {
+      room.scoreJianpuText.set(scoreId, jianpuText);
+      item.hasJianpuSource = true;
     }
 
     let systemMessage: ChatMessage | undefined;
@@ -1407,9 +1451,11 @@ export class RoomManager {
       if (!room.scorePlayback.activeScoreId) {
         this.activateScoreInternal(room, scoreId);
       }
-      systemMessage = this.makeSystemMessage(
-        `PDF 樂譜「${item.title}」辨識完成（共 ${item.totalMeasures} 小節、${item.trackCount} 條音軌）`
-      );
+      const kindLabel = item.hasJianpuSource ? '簡譜' : 'PDF 樂譜';
+      const summarySuffix = item.jianpuSummary
+        ? `（${item.jianpuSummary.keyLabel} · ${item.jianpuSummary.timeSignature} · ♩=${item.jianpuSummary.bpm}，共 ${item.totalMeasures} 小節、${item.trackCount} 條音軌）`
+        : `（共 ${item.totalMeasures} 小節、${item.trackCount} 條音軌）`;
+      systemMessage = this.makeSystemMessage(`${kindLabel}「${item.title}」辨識完成${summarySuffix}`);
       this.pushChat(room, systemMessage);
     } else if (patch.status === 'error') {
       systemMessage = this.makeSystemMessage(
@@ -1419,6 +1465,81 @@ export class RoomManager {
     }
 
     return { item: { ...item }, scoreState: this.toScoreState(room), systemMessage };
+  }
+
+  updateScoreFromJianpu(
+    codeRaw: string,
+    memberId: string,
+    scoreId: string,
+    jianpuText: string,
+    parsed: ParsedScore,
+    summary: JianpuMetadataSummary
+  ):
+    | { ok: true; item: RoomScoreItem; scoreState: RoomScoreState; systemMessage: ChatMessage }
+    | { ok: false; code: string; message: string } {
+    const room = this.rooms.get(codeRaw.trim().toUpperCase());
+    const member = room?.members.get(memberId);
+    if (!room || !member) {
+      return { ok: false, code: 'ROOM_NOT_FOUND', message: '找不到房間或成員資訊' };
+    }
+    if (!member.isHost && !room.scorePlayback.allowAllControl) {
+      return { ok: false, code: 'FORBIDDEN', message: '目前僅限房主校正樂譜' };
+    }
+    const item = room.scoreQueue.find((s) => s.id === scoreId);
+    if (!item || item.status !== 'ready') {
+      return { ok: false, code: 'SCORE_NOT_FOUND', message: '找不到可校正的樂譜' };
+    }
+
+    room.scoreData.set(scoreId, parsed);
+    room.scoreJianpuText.set(scoreId, jianpuText);
+
+    item.title = parsed.title;
+    item.durationMs = parsed.durationMs;
+    item.totalMeasures = parsed.totalMeasures;
+    item.trackCount = parsed.tracks.length;
+    item.hasJianpuSource = true;
+    item.jianpuSummary = summary;
+    item.revision = (item.revision ?? 1) + 1;
+
+    // Keep active playback & track assignments valid after measure/track changes
+    if (room.scorePlayback.activeScoreId === scoreId) {
+      const validTrackIds = new Set(parsed.tracks.map((t) => t.id));
+      for (const [mid, tids] of room.scoreTrackAssignments.entries()) {
+        const filtered = tids.filter((tid) => validTrackIds.has(tid));
+        if (filtered.length > 0) {
+          room.scoreTrackAssignments.set(mid, filtered);
+        } else {
+          room.scoreTrackAssignments.delete(mid);
+        }
+      }
+      room.scorePlayback.isPlaying = false;
+      room.scorePlayback.positionMs = 0;
+      room.scorePlayback.anchorServerTime = Date.now();
+      room.scorePlayback.loopStartMeasure = Math.max(
+        1,
+        Math.min(room.scorePlayback.loopStartMeasure, parsed.totalMeasures)
+      );
+      room.scorePlayback.loopEndMeasure = Math.max(
+        room.scorePlayback.loopStartMeasure,
+        Math.min(room.scorePlayback.loopEndMeasure, parsed.totalMeasures)
+      );
+      room.scorePlayback.stepIndex = 0;
+      room.scorePlayback.stepTimeMs = 0;
+      room.scorePlayback.waitLoopWrap = false;
+      room.scorePlayback.stepReadyMembers = {};
+    }
+
+    const systemMessage = this.makeSystemMessage(
+      `${member.nickname} 校正了簡譜「${item.title}」（${summary.keyLabel} · ${summary.timeSignature} · ♩=${summary.bpm}）`
+    );
+    this.pushChat(room, systemMessage);
+
+    return {
+      ok: true,
+      item: { ...item },
+      scoreState: this.toScoreState(room),
+      systemMessage,
+    };
   }
 
   selectScore(
@@ -1459,6 +1580,8 @@ export class RoomManager {
 
     const [removed] = room.scoreQueue.splice(idx, 1);
     room.scoreData.delete(scoreId);
+    room.scoreJianpuText.delete(scoreId);
+    this.onScoreRemoved?.(room.code, scoreId);
 
     if (room.scorePlayback.activeScoreId === scoreId) {
       const nextReady = room.scoreQueue.find((s) => s.status === 'ready');

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_VELOCITY_CONFIG,
   applyRangeLimit,
@@ -643,7 +643,14 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       .catch(() => undefined);
   }, []);
 
-  // Fetch full ParsedScore JSON over HTTP whenever activeScoreId changes
+  // Track active score revision so quick-corrections automatically refresh all clients
+  const activeScoreRevision = useMemo(() => {
+    const scoreId = scoreState.activeScoreId;
+    if (!scoreId) return 1;
+    return scoreState.queue.find((q) => q.id === scoreId)?.revision ?? 1;
+  }, [scoreState.activeScoreId, scoreState.queue]);
+
+  // Fetch full ParsedScore JSON over HTTP whenever activeScoreId or revision changes
   useEffect(() => {
     const scoreId = scoreState.activeScoreId;
     if (!scoreId) {
@@ -653,7 +660,8 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       return;
     }
 
-    const cached = scoreCacheRef.current.get(scoreId);
+    const cacheKey = `${scoreId}:${activeScoreRevision}`;
+    const cached = scoreCacheRef.current.get(cacheKey);
     if (cached) {
       setActiveScore(cached);
       return;
@@ -661,12 +669,14 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
 
     let cancelled = false;
     setLoadingScore(true);
-    void fetch(`/api/rooms/${encodeURIComponent(roomCode)}/scores/${encodeURIComponent(scoreId)}`)
+    void fetch(
+      `/api/rooms/${encodeURIComponent(roomCode)}/scores/${encodeURIComponent(scoreId)}?v=${activeScoreRevision}`
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { score?: ParsedScore } | null) => {
         if (cancelled) return;
         if (data?.score) {
-          scoreCacheRef.current.set(scoreId, data.score);
+          scoreCacheRef.current.set(cacheKey, data.score);
           setActiveScore(data.score);
         }
       })
@@ -678,7 +688,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     return () => {
       cancelled = true;
     };
-  }, [roomCode, scoreState.activeScoreId]);
+  }, [roomCode, scoreState.activeScoreId, activeScoreRevision]);
 
   const handleFollowVisualChange = useCallback((snapshot: FollowVisualSnapshot) => {
     setGuideNotes(snapshot.guideNotes);
