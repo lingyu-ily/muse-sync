@@ -79,6 +79,7 @@ docker compose up -d --build
    - `SOUNDFONT_PACK`：預載套件層級（`core` / `lite` / `full`，預設 `core`）
    - `SOUNDFONT_ON_DEMAND`：是否允許旗艦大檔由伺服器按需下載快取（預設 `true`）
    - `SOUNDFONT_URL`：（選填）自訂預設 `.sf2` / `.sf3` 下載連結
+   - `OMR_ENABLED` / `OMR_MAX_PAGES` / `OMR_TIMEOUT_MS` / `OMR_CONCURRENCY`：PDF 辨識設定（需將伺服器 Docker Image 切換為 `Node.js 22 + PDF OMR (Audiveris)`，即 `deploy/Dockerfile.calagopus-omr` 所建置的 `ghcr.io/lingyu-ily/muse-sync-yolk:nodejs22-omr`，並建議分配 ≥ 1.5GB–2GB RAM）
 4. 啟動伺服器後，程式會自動監聽面板分配的 `SERVER_PORT`，在日誌出現 `Muse-Sync server listening` 即完成開服。
 
 ---

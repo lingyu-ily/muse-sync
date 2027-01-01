@@ -10,6 +10,7 @@
   "description": "Muse-Sync — FFXIV 多人即時合奏網站（單一埠號整合前端、WebSocket、28 種 FFXIV 樂器與本地託管 SoundFont2）。支援 Calagopus / Pterodactyl 面板一鍵部署。",
   "features": null,
   "docker_images": {
+    "Node.js 22 + PDF OMR (Audiveris)": "ghcr.io/lingyu-ily/muse-sync-yolk:nodejs22-omr",
     "Node.js 22": "ghcr.io/parkervcp/yolks:nodejs_22",
     "Node.js 24": "ghcr.io/parkervcp/yolks:nodejs_24"
   },
@@ -107,6 +108,46 @@
       "user_viewable": true,
       "user_editable": true,
       "rules": "nullable|string|max:512",
+      "field_type": "text"
+    },
+    {
+      "name": "Enable PDF OMR (Audiveris)",
+      "description": "是否啟用 PDF 樂譜光學辨識（需搭配 Node.js 22 + PDF OMR 映像，建議容器記憶體 >= 1.5GB）。",
+      "env_variable": "OMR_ENABLED",
+      "default_value": "true",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|in:true,false",
+      "field_type": "text"
+    },
+    {
+      "name": "PDF OMR Max Pages",
+      "description": "單份 PDF 樂譜允許辨識的最大頁數（1–100，預設 20）。",
+      "env_variable": "OMR_MAX_PAGES",
+      "default_value": "20",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|min:1|max:100",
+      "field_type": "text"
+    },
+    {
+      "name": "PDF OMR Timeout (ms)",
+      "description": "單次 PDF 辨識逾時毫秒數（預設 180000 = 3 分鐘）。",
+      "env_variable": "OMR_TIMEOUT_MS",
+      "default_value": "180000",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|min:30000|max:600000",
+      "field_type": "text"
+    },
+    {
+      "name": "PDF OMR Concurrency",
+      "description": "同時執行的 PDF 辨識任務數量上限（1–4，預設 1，避免記憶體不足）。",
+      "env_variable": "OMR_CONCURRENCY",
+      "default_value": "1",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|min:1|max:4",
       "field_type": "text"
     }
   ]

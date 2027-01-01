@@ -1,0 +1,59 @@
+# Calagopus / Pterodactyl Yolk image for Muse-Sync with built-in Audiveris PDF OMR
+# Based on the standard Node.js 22 Yolk image so container user, /home/container, and entrypoint.sh remain 100% compatible.
+FROM ghcr.io/parkervcp/yolks:nodejs_22
+
+LABEL org.opencontainers.image.title="Muse-Sync Calagopus Yolk (Node.js 22 + Audiveris OMR)"
+LABEL org.opencontainers.image.description="Pterodactyl / Calagopus compatible Node.js 22 Yolk image with Audiveris PDF OMR pre-installed."
+LABEL org.opencontainers.image.source="https://github.com/lingyu-ily/muse-sync"
+
+USER root
+
+ARG AUDIVERIS_DEB_URL=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      jq \
+      tesseract-ocr \
+      tesseract-ocr-eng \
+      libfreetype6 \
+      fontconfig \
+      libxi6 \
+      libxrender1 \
+      libxtst6 \
+    && ARCH="$(dpkg --print-architecture)" \
+    && if [ "$ARCH" != "amd64" ]; then \
+         echo "[Muse-Sync] Error: Prebuilt Audiveris .deb is amd64-only (detected $ARCH)" >&2; \
+         exit 1; \
+       fi \
+    && DEB_URL="$AUDIVERIS_DEB_URL" \
+    && if [ -z "$DEB_URL" ]; then \
+         RELEASE_JSON="$(curl -fsSL https://api.github.com/repos/Audiveris/audiveris/releases/latest)"; \
+         DEB_URL="$(printf '%s' "$RELEASE_JSON" \
+           | jq -r '.assets[] | select(.name | test("ubuntu22\\.04.*\\.deb$"; "i")) | .browser_download_url' \
+           | head -n 1)"; \
+         if [ -z "$DEB_URL" ]; then \
+           DEB_URL="$(printf '%s' "$RELEASE_JSON" \
+             | jq -r '.assets[] | select(.name | test("ubuntu(24|22)\\.04.*\\.deb$"; "i")) | .browser_download_url' \
+             | head -n 1)"; \
+         fi; \
+       fi \
+    && if [ -z "$DEB_URL" ]; then \
+         echo "[Muse-Sync] Error: Audiveris .deb release asset not found" >&2; \
+         exit 1; \
+       fi \
+    && echo "[Muse-Sync] Installing Audiveris from $DEB_URL" \
+    && curl -fsSL "$DEB_URL" -o /tmp/audiveris.deb \
+    && apt-get install -y --no-install-recommends /tmp/audiveris.deb \
+    && rm -f /tmp/audiveris.deb \
+    && test -x /opt/audiveris/bin/Audiveris \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV AUDIVERIS_CMD=/opt/audiveris/bin/Audiveris
+ENV OMR_ENABLED=true
+ENV OMR_TIMEOUT_MS=180000
+ENV OMR_MAX_PAGES=20
+ENV OMR_CONCURRENCY=1
+
+USER container
+WORKDIR /home/container
