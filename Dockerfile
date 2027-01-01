@@ -49,7 +49,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            fi; \
            if [ -n "$DEB_URL" ]; then \
              echo "[Muse-Sync] Installing Audiveris from $DEB_URL"; \
-             curl -fsSL "$DEB_URL" -o /tmp/audiveris.deb \
+             mkdir -p /usr/share/desktop-directories /usr/share/applications \
+             && curl -fsSL "$DEB_URL" -o /tmp/audiveris.deb \
              && apt-get install -y --no-install-recommends /tmp/audiveris.deb \
              && rm -f /tmp/audiveris.deb; \
            else \
