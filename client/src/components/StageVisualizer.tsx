@@ -5,6 +5,8 @@ import {
   type ReadyCheckState,
 } from '@muse-sync/shared';
 import { Check, Loader2, Sparkles, X } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
+import { floatingBarVariants } from '../motion/presets.js';
 
 export interface ActiveNoteVisual {
   id: string;
@@ -219,47 +221,56 @@ export function StageVisualizer(props: StageVisualizerProps) {
       </div>
 
       {/* Ready Check Floating Bar */}
-      {readyCheck?.active && (
-        <div className="relative z-20 mx-4 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-eorzea-gold/70 bg-eorzea-surface/95 px-4 py-2.5 shadow-lg">
-          <div>
-            <p className="text-xs font-semibold text-eorzea-goldBright">合奏準備確認 (Ready Check)</p>
-            <p className="text-[11px] text-eorzea-muted">
-              已就緒：
-              <span className="tabular-nums text-eorzea-ivory">
-                {Object.values(readyCheck.responses).filter((r) => r === 'ready').length} / {performers.length}
-              </span>
-            </p>
-          </div>
-          {selfMember?.role === 'performer' && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onRespondReady(true)}
-                className={`flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
-                  myReadyResponse === 'ready'
-                    ? 'bg-emerald-500 text-eorzea-bg'
-                    : 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/50 hover:bg-emerald-500/30'
-                }`}
-              >
-                <Check className="h-3.5 w-3.5" />
-                準備好了
-              </button>
-              <button
-                type="button"
-                onClick={() => onRespondReady(false)}
-                className={`flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
-                  myReadyResponse === 'not_ready'
-                    ? 'bg-red-500 text-white'
-                    : 'bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25'
-                }`}
-              >
-                <X className="h-3.5 w-3.5" />
-                稍等一下
-              </button>
+      <AnimatePresence>
+        {readyCheck?.active && (
+          <m.div
+            key="ready-check-bar"
+            variants={floatingBarVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="relative z-20 mx-4 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-eorzea-gold/70 bg-eorzea-surface/95 px-4 py-2.5 shadow-lg"
+          >
+            <div>
+              <p className="text-xs font-semibold text-eorzea-goldBright">合奏準備確認 (Ready Check)</p>
+              <p className="text-[11px] text-eorzea-muted">
+                已就緒：
+                <span className="tabular-nums text-eorzea-ivory">
+                  {Object.values(readyCheck.responses).filter((r) => r === 'ready').length} / {performers.length}
+                </span>
+              </p>
             </div>
-          )}
-        </div>
-      )}
+            {selfMember?.role === 'performer' && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onRespondReady(true)}
+                  className={`flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                    myReadyResponse === 'ready'
+                      ? 'bg-emerald-500 text-eorzea-bg'
+                      : 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/50 hover:bg-emerald-500/30'
+                  }`}
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  準備好了
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRespondReady(false)}
+                  className={`flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                    myReadyResponse === 'not_ready'
+                      ? 'bg-red-500 text-white'
+                      : 'bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25'
+                  }`}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  稍等一下
+                </button>
+              </div>
+            )}
+          </m.div>
+        )}
+      </AnimatePresence>
 
       {/* Giant Count-in Overlay */}
       {countInDisplay && (

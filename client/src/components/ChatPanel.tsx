@@ -9,12 +9,18 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
 import {
   CHAT_SOUND_PRESETS,
   getChatSoundPreset,
   type ChatSoundConfig,
   type ChatSoundPresetId,
 } from '../audio/chatNotificationSound.js';
+import {
+  COLLAPSE_ENTER,
+  COLLAPSE_EXIT,
+  chatMessageVariants,
+} from '../motion/presets.js';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -39,6 +45,31 @@ export function ChatPanel({
   const [draft, setDraft] = useState('');
   const [soundMenuOpen, setSoundMenuOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  // Track historical messages so only newly arriving messages animate in
+  const knownIdsRef = useRef<Set<string> | null>(null);
+  const sawNonEmptyRef = useRef(false);
+  if (knownIdsRef.current === null) {
+    knownIdsRef.current = new Set(messages.map((m) => m.id));
+    if (messages.length > 0) {
+      sawNonEmptyRef.current = true;
+    }
+  } else if (!sawNonEmptyRef.current && messages.length > 1) {
+    for (const msg of messages) {
+      knownIdsRef.current.add(msg.id);
+    }
+    sawNonEmptyRef.current = true;
+  }
+
+  useEffect(() => {
+    if (!knownIdsRef.current) return;
+    if (messages.length > 0) {
+      sawNonEmptyRef.current = true;
+    }
+    for (const msg of messages) {
+      knownIdsRef.current.add(msg.id);
+    }
+  }, [messages]);
 
   const volumePct = Math.round(soundConfig.volume * 100);
   const activePreset = getChatSoundPreset(soundConfig.preset);
@@ -146,8 +177,16 @@ export function ChatPanel({
         </div>
 
         {/* Collapsible Notification Sound Settings Drawer */}
-        {soundMenuOpen && (
-          <div className="mt-2 space-y-2.5 border-t border-eorzea-border/50 pt-2 text-[11px]">
+        <AnimatePresence initial={false}>
+          {soundMenuOpen && (
+            <m.div
+              key="chat-sound-drawer"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1, transition: COLLAPSE_ENTER }}
+              exit={{ height: 0, opacity: 0, transition: COLLAPSE_EXIT }}
+              className="overflow-hidden"
+            >
+              <div className="mt-2 space-y-2.5 border-t border-eorzea-border/50 pt-2 text-[11px]">
             {/* Preset Grid */}
             <div>
               <div className="mb-1 flex items-center justify-between text-[10px] text-eorzea-muted">
@@ -239,8 +278,10 @@ export function ChatPanel({
                 僅提示其他成員的新訊息，不會錄入合奏錄音
               </p>
             </div>
-          </div>
-        )}
+              </div>
+            </m.div>
+          )}
+        </AnimatePresence>
       </div>
 
       {/* Message stream */}
@@ -248,33 +289,43 @@ export function ChatPanel({
         {messages.length === 0 && (
           <p className="py-6 text-center text-eorzea-muted">歡迎來到合奏廳，在這裡與夥伴打聲招呼吧♪</p>
         )}
-        {messages.map((m) => {
-          if (m.kind === 'system') {
+        {messages.map((msg) => {
+          const isNew = !(knownIdsRef.current?.has(msg.id) ?? false);
+          if (msg.kind === 'system') {
             return (
-              <div key={m.id} className="flex items-start justify-between gap-2 text-[11px] text-eorzea-muted">
-                <span className="leading-relaxed">• {m.text}</span>
-                <span className="shrink-0 tabular-nums opacity-60">{formatTime(m.timestamp)}</span>
-              </div>
+              <m.div
+                key={msg.id}
+                variants={chatMessageVariants}
+                initial={isNew ? 'hidden' : false}
+                animate="visible"
+                className="flex items-start justify-between gap-2 text-[11px] text-eorzea-muted"
+              >
+                <span className="leading-relaxed">• {msg.text}</span>
+                <span className="shrink-0 tabular-nums opacity-60">{formatTime(msg.timestamp)}</span>
+              </m.div>
             );
           }
 
           return (
-            <div
-              key={m.id}
+            <m.div
+              key={msg.id}
+              variants={chatMessageVariants}
+              initial={isNew ? 'hidden' : false}
+              animate="visible"
               className={`rounded px-2 py-1.5 ${
-                m.kind === 'callout'
+                msg.kind === 'callout'
                   ? 'border border-eorzea-gold/40 bg-eorzea-gold/10'
                   : 'bg-eorzea-bg/50'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold" style={{ color: m.senderColor ?? '#E7CB82' }}>
-                  {m.senderName}
+                <span className="font-semibold" style={{ color: msg.senderColor ?? '#E7CB82' }}>
+                  {msg.senderName}
                 </span>
-                <span className="tabular-nums text-[10px] text-eorzea-muted">{formatTime(m.timestamp)}</span>
+                <span className="tabular-nums text-[10px] text-eorzea-muted">{formatTime(msg.timestamp)}</span>
               </div>
-              <p className="mt-0.5 break-words text-eorzea-ivory">{m.text}</p>
-            </div>
+              <p className="mt-0.5 break-words text-eorzea-ivory">{msg.text}</p>
+            </m.div>
           );
         })}
       </div>

@@ -20,6 +20,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { m } from 'motion/react';
+import { AnimatedModal } from '../motion/AnimatedModal.js';
+import { TabIndicator } from '../motion/TabIndicator.js';
+import { tabPanelVariants } from '../../motion/presets.js';
 
 interface ScoreQueueDrawerProps {
   open: boolean;
@@ -100,8 +104,6 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
     () => validateJianpuText(jianpuDraft, '純文字簡譜'),
     [jianpuDraft]
   );
-
-  if (!open) return null;
 
   const uploadFile = async (file: File) => {
     setUploadError(null);
@@ -185,9 +187,14 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
     : '4/4';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-eorzea-border bg-eorzea-surface shadow-2xl">
-        {/* Header */}
+    <AnimatedModal
+      open={open}
+      onBackdropClick={onClose}
+      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      ariaLabel="房間樂譜曲單"
+      panelClassName="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-eorzea-border bg-eorzea-surface shadow-2xl"
+    >
+      {/* Header */}
         <div className="flex items-center justify-between border-b border-eorzea-border px-5 py-3.5">
           <div className="flex items-center gap-2">
             <FileMusic className="h-4 w-4 text-eorzea-goldBright" />
@@ -225,13 +232,16 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
                   setUploadError(null);
                   setIntakeTab('file');
                 }}
-                className={`border-b-2 pb-2 text-sm font-medium transition-colors duration-150 ${
+                className={`relative pb-2 text-sm font-medium transition-colors duration-150 ${
                   intakeTab === 'file'
-                    ? 'border-eorzea-goldBright text-eorzea-goldBright'
-                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
                 }`}
               >
                 檔案上傳
+                {intakeTab === 'file' && (
+                  <TabIndicator layoutId="score-queue-tab" className="bg-eorzea-goldBright" />
+                )}
               </button>
               <button
                 type="button"
@@ -241,13 +251,16 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
                   setUploadError(null);
                   setIntakeTab('jianpu_text');
                 }}
-                className={`border-b-2 pb-2 text-sm font-medium transition-colors duration-150 ${
+                className={`relative pb-2 text-sm font-medium transition-colors duration-150 ${
                   intakeTab === 'jianpu_text'
-                    ? 'border-eorzea-goldBright text-eorzea-goldBright'
-                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
                 }`}
               >
                 純文字簡譜
+                {intakeTab === 'jianpu_text' && (
+                  <TabIndicator layoutId="score-queue-tab" className="bg-eorzea-goldBright" />
+                )}
               </button>
             </div>
 
@@ -294,6 +307,12 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
             )}
           </div>
 
+          <m.div
+            key={intakeTab}
+            variants={tabPanelVariants}
+            initial="hidden"
+            animate="visible"
+          >
           {intakeTab === 'file' ? (
             <>
               <div
@@ -473,6 +492,7 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
               </div>
             </div>
           )}
+          </m.div>
 
           {uploadError && (
             <p className="mt-2.5 flex items-start gap-1.5 text-[13px] text-red-300">
@@ -606,7 +626,6 @@ export function ScoreQueueDrawer(props: ScoreQueueDrawerProps) {
             </ul>
           )}
         </div>
-      </div>
-    </div>
+    </AnimatedModal>
   );
 }

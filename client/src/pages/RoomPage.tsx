@@ -73,6 +73,17 @@ import { SoundFontModal } from '../components/SoundFontModal.js';
 import { StageVisualizer, type ActiveNoteVisual } from '../components/StageVisualizer.js';
 import { VirtualKeyboard } from '../components/VirtualKeyboard.js';
 import { ScoreWorkspace } from '../components/score/ScoreWorkspace.js';
+import { AnimatedModal } from '../components/motion/AnimatedModal.js';
+import { TabIndicator } from '../components/motion/TabIndicator.js';
+import { AnimatePresence, m } from 'motion/react';
+import {
+  COLLAPSE_ENTER,
+  COLLAPSE_EXIT,
+  SPRING_SNAPPY,
+  modalPanelVariants,
+  tabPanelVariants,
+  toastVariants,
+} from '../motion/presets.js';
 import {
   cloneKeybindingConfig,
   findActionForKeyCode,
@@ -215,6 +226,21 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
     disconnectedAt: null,
   });
   const [roomClosedNotice, setRoomClosedNotice] = useState<RoomClosedNotice | null>(null);
+  const lastRoomClosedNoticeRef = useRef<RoomClosedNotice | null>(null);
+  if (roomClosedNotice) {
+    lastRoomClosedNoticeRef.current = roomClosedNotice;
+  }
+  const displayRoomClosedNotice = roomClosedNotice ?? lastRoomClosedNoticeRef.current;
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
+  );
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
   const [recreatingRoom, setRecreatingRoom] = useState(false);
   const [recreateError, setRecreateError] = useState<string | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -1605,7 +1631,12 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
   if (needPassword || (joinError && !settings)) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4 text-eorzea-ivory">
-        <div className="w-full max-w-sm rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl">
+        <m.div
+          variants={modalPanelVariants}
+          initial="hidden"
+          animate="visible"
+          className="w-full max-w-sm rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl"
+        >
           <h1 className="font-display text-xl font-bold text-eorzea-goldBright">
             {needPassword ? '此合奏房間需要密碼' : '無法加入房間'}
           </h1>
@@ -1641,10 +1672,12 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
           >
             返回合奏大廳
           </button>
-        </div>
+        </m.div>
       </div>
     );
   }
+
+  const isFocusCollapsed = focusMode && centerTab === 'score';
 
   return (
     <div className="flex min-h-screen flex-col bg-eorzea-bg text-eorzea-ivory lg:h-screen lg:overflow-hidden">
@@ -2025,42 +2058,58 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       {/* Main 3-Column Workspace */}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
         {/* Left Sidebar: Instruments & Input/Velocity Controls */}
-        <aside
-          className={`flex w-full shrink-0 flex-col border-b border-eorzea-border bg-eorzea-surface/75 lg:w-72 lg:overflow-y-auto lg:border-r lg:border-b-0 xl:w-80 ${
-            focusMode && centerTab === 'score' ? 'hidden' : ''
+        <m.div
+          initial={false}
+          animate={
+            isDesktop
+              ? {
+                  width: isFocusCollapsed ? 0 : 'auto',
+                  opacity: isFocusCollapsed ? 0 : 1,
+                }
+              : {
+                  height: isFocusCollapsed ? 0 : 'auto',
+                  opacity: isFocusCollapsed ? 0 : 1,
+                }
+          }
+          transition={isFocusCollapsed ? COLLAPSE_EXIT : COLLAPSE_ENTER}
+          aria-hidden={isFocusCollapsed}
+          className={`flex min-h-0 shrink-0 overflow-hidden ${
+            isFocusCollapsed ? 'pointer-events-none' : ''
           }`}
         >
-          <InstrumentPicker
-            selected={instrument}
-            disabled={isListener}
-            onSelect={handleSelectInstrument}
-          />
-          <InputControls
-            midiSupported={midiSupported}
-            midiGranted={midiGranted}
-            midiDevices={midiDevices}
-            selectedMidiDevice={selectedMidiDevice}
-            midiChannelFilter={midiChannelFilter}
-            lastMidiVelocity={lastMidiVelocity}
-            velocityConfig={velocityConfig}
-            ffxivRangeMode={ffxivRangeMode}
-            keybindings={keybindings}
-            baseOctave={baseOctave}
-            transpose={transpose}
-            sustainRelease={sustainRelease}
-            sustainActive={sustainActive}
-            onSelectMidiDevice={setSelectedMidiDevice}
-            onSelectMidiChannel={setMidiChannelFilter}
-            onChangeVelocity={(patch) => setVelocityConfig((prev) => ({ ...prev, ...patch }))}
-            onToggleFfxivRange={setFfxivRangeMode}
-            onChangeSustainRelease={handleChangeSustainRelease}
-            onChangeKeyboardLayout={handleChangeKeyboardLayout}
-            onOpenKeybindingModal={() => setKeybindingModalOpen(true)}
-            onChangeOctave={setBaseOctave}
-            onChangeTranspose={setTranspose}
-            onPanic={handlePanic}
-          />
-        </aside>
+          <aside className="flex w-full shrink-0 flex-col border-b border-eorzea-border bg-eorzea-surface/75 lg:h-full lg:w-72 lg:overflow-y-auto lg:border-r lg:border-b-0 xl:w-80">
+            <InstrumentPicker
+              selected={instrument}
+              disabled={isListener}
+              onSelect={handleSelectInstrument}
+            />
+            <InputControls
+              midiSupported={midiSupported}
+              midiGranted={midiGranted}
+              midiDevices={midiDevices}
+              selectedMidiDevice={selectedMidiDevice}
+              midiChannelFilter={midiChannelFilter}
+              lastMidiVelocity={lastMidiVelocity}
+              velocityConfig={velocityConfig}
+              ffxivRangeMode={ffxivRangeMode}
+              keybindings={keybindings}
+              baseOctave={baseOctave}
+              transpose={transpose}
+              sustainRelease={sustainRelease}
+              sustainActive={sustainActive}
+              onSelectMidiDevice={setSelectedMidiDevice}
+              onSelectMidiChannel={setMidiChannelFilter}
+              onChangeVelocity={(patch) => setVelocityConfig((prev) => ({ ...prev, ...patch }))}
+              onToggleFfxivRange={setFfxivRangeMode}
+              onChangeSustainRelease={handleChangeSustainRelease}
+              onChangeKeyboardLayout={handleChangeKeyboardLayout}
+              onOpenKeybindingModal={() => setKeybindingModalOpen(true)}
+              onChangeOctave={setBaseOctave}
+              onChangeTranspose={setTranspose}
+              onPanic={handlePanic}
+            />
+          </aside>
+        </m.div>
 
         {/* Center Stage / Score Follow-Along Workspace */}
         <main
@@ -2077,22 +2126,23 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
                   setCenterTab('stage');
                   setFocusMode(false);
                 }}
-                className={`flex items-center gap-1.5 border-b-2 px-3 py-2 font-semibold transition-colors duration-150 ${
+                className={`relative flex items-center gap-1.5 px-3 py-2 font-semibold transition-colors duration-150 ${
                   centerTab === 'stage'
-                    ? 'border-eorzea-gold text-eorzea-goldBright'
-                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 演奏舞台
+                {centerTab === 'stage' && <TabIndicator layoutId="room-center-tab" />}
               </button>
               <button
                 type="button"
                 onClick={() => setCenterTab('score')}
-                className={`flex items-center gap-1.5 border-b-2 px-3 py-2 font-semibold transition-colors duration-150 ${
+                className={`relative flex items-center gap-1.5 px-3 py-2 font-semibold transition-colors duration-150 ${
                   centerTab === 'score'
-                    ? 'border-eorzea-gold text-eorzea-goldBright'
-                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
                 }`}
               >
                 <FileMusic className="h-3.5 w-3.5" />
@@ -2102,6 +2152,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
                     ({scoreState.queue.length})
                   </span>
                 )}
+                {centerTab === 'score' && <TabIndicator layoutId="room-center-tab" />}
               </button>
             </div>
 
@@ -2112,55 +2163,75 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
             )}
           </div>
 
-          {centerTab === 'stage' ? (
-            <StageVisualizer
-              members={members}
-              selfId={selfId}
-              activityLevels={activityLevels}
-              recentNotes={recentNotes}
-              readyCheck={readyCheck}
-              countIn={countIn}
-              countInDisplay={countInDisplay}
-              metronomeBeat={metronomeBeat}
-              metronomeEnabled={metronome.enabled}
-              onRespondReady={(ready) => wsRef.current?.send({ type: 'ensemble:ready_response', ready })}
-            />
-          ) : (
-            <ScoreWorkspace
-              roomCode={roomCode}
-              selfId={selfId}
-              selfInstrument={instrument}
-              members={members}
-              scoreState={scoreState}
-              activeScore={activeScore}
-              loadingScore={loadingScore}
-              omrStatus={omrStatus}
-              full88={full88}
-              focusMode={focusMode}
-              ffxivRangeMode={ffxivRangeMode}
-              keybindings={keybindings}
-              baseOctave={baseOctave}
-              transpose={transpose}
-              activeNotes={activeNotes}
-              getServerNow={getServerNow}
-              scrollLeftSync={focusMode ? keyboardScrollLeft : undefined}
-              onScrollHorizontal={focusMode ? setKeyboardScrollLeft : undefined}
-              onToggleFocusMode={() => setFocusMode((f) => !f)}
-              onSelectScore={(scoreId) => wsRef.current?.send({ type: 'score:select', scoreId })}
-              onRemoveScore={(scoreId) => wsRef.current?.send({ type: 'score:remove', scoreId })}
-              onToggleAllowAllControl={(allowAllControl) =>
-                wsRef.current?.send({ type: 'score:set_permissions', allowAllControl })
-              }
-              onSelectTracks={(trackIds) => wsRef.current?.send({ type: 'score:select_tracks', trackIds })}
-              onTransport={(command) => wsRef.current?.send({ type: 'score:transport', command })}
-              onReportStepReady={(stepIndex, ready) =>
-                wsRef.current?.send({ type: 'score:step_ready', stepIndex, ready })
-              }
-              onUnlockAudio={unlockAudio}
-              onFollowVisualChange={handleFollowVisualChange}
-              registerNoteInputHandler={registerScoreNoteInput}
-            />
-          )}
+          <AnimatePresence mode="wait" initial={false}>
+            {centerTab === 'stage' ? (
+              <m.div
+                key="center-stage"
+                variants={tabPanelVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                <StageVisualizer
+                  members={members}
+                  selfId={selfId}
+                  activityLevels={activityLevels}
+                  recentNotes={recentNotes}
+                  readyCheck={readyCheck}
+                  countIn={countIn}
+                  countInDisplay={countInDisplay}
+                  metronomeBeat={metronomeBeat}
+                  metronomeEnabled={metronome.enabled}
+                  onRespondReady={(ready) => wsRef.current?.send({ type: 'ensemble:ready_response', ready })}
+                />
+              </m.div>
+            ) : (
+              <m.div
+                key="center-score"
+                variants={tabPanelVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                <ScoreWorkspace
+                  roomCode={roomCode}
+                  selfId={selfId}
+                  selfInstrument={instrument}
+                  members={members}
+                  scoreState={scoreState}
+                  activeScore={activeScore}
+                  loadingScore={loadingScore}
+                  omrStatus={omrStatus}
+                  full88={full88}
+                  focusMode={focusMode}
+                  ffxivRangeMode={ffxivRangeMode}
+                  keybindings={keybindings}
+                  baseOctave={baseOctave}
+                  transpose={transpose}
+                  activeNotes={activeNotes}
+                  getServerNow={getServerNow}
+                  scrollLeftSync={focusMode ? keyboardScrollLeft : undefined}
+                  onScrollHorizontal={focusMode ? setKeyboardScrollLeft : undefined}
+                  onToggleFocusMode={() => setFocusMode((f) => !f)}
+                  onSelectScore={(scoreId) => wsRef.current?.send({ type: 'score:select', scoreId })}
+                  onRemoveScore={(scoreId) => wsRef.current?.send({ type: 'score:remove', scoreId })}
+                  onToggleAllowAllControl={(allowAllControl) =>
+                    wsRef.current?.send({ type: 'score:set_permissions', allowAllControl })
+                  }
+                  onSelectTracks={(trackIds) => wsRef.current?.send({ type: 'score:select_tracks', trackIds })}
+                  onTransport={(command) => wsRef.current?.send({ type: 'score:transport', command })}
+                  onReportStepReady={(stepIndex, ready) =>
+                    wsRef.current?.send({ type: 'score:step_ready', stepIndex, ready })
+                  }
+                  onUnlockAudio={unlockAudio}
+                  onFollowVisualChange={handleFollowVisualChange}
+                  registerNoteInputHandler={registerScoreNoteInput}
+                />
+              </m.div>
+            )}
+          </AnimatePresence>
 
           {/* Count-in overlay also visible over ScoreWorkspace */}
           {centerTab === 'score' && countInDisplay && (
@@ -2173,73 +2244,120 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
         </main>
 
         {/* Right Sidebar: Chat Room & Per-Member Mixer */}
-        <aside
-          className={`flex h-72 w-full shrink-0 flex-col border-t border-eorzea-border bg-eorzea-surface/80 lg:h-auto lg:w-80 lg:border-t-0 lg:border-l xl:w-88 ${
-            focusMode && centerTab === 'score' ? 'hidden' : ''
+        <m.div
+          initial={false}
+          animate={
+            isDesktop
+              ? {
+                  width: isFocusCollapsed ? 0 : 'auto',
+                  opacity: isFocusCollapsed ? 0 : 1,
+                }
+              : {
+                  height: isFocusCollapsed ? 0 : 'auto',
+                  opacity: isFocusCollapsed ? 0 : 1,
+                }
+          }
+          transition={isFocusCollapsed ? COLLAPSE_EXIT : COLLAPSE_ENTER}
+          aria-hidden={isFocusCollapsed}
+          className={`flex min-h-0 shrink-0 overflow-hidden ${
+            isFocusCollapsed ? 'pointer-events-none' : ''
           }`}
         >
-          <div className="grid grid-cols-2 border-b border-eorzea-border text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => setRightTab('chat')}
-              className={`flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
-                rightTab === 'chat'
-                  ? 'border-b-2 border-eorzea-gold text-eorzea-goldBright'
-                  : 'text-eorzea-muted hover:text-eorzea-ivory'
-              }`}
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              合奏聊天室
-              {unreadChatCount > 0 && rightTab !== 'chat' && (
-                <span className="rounded-full bg-eorzea-gold px-1.5 text-[10px] font-bold tabular-nums leading-4 text-eorzea-bg">
-                  {unreadChatCount > 99 ? '99+' : unreadChatCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setRightTab('mixer')}
-              className={`flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
-                rightTab === 'mixer'
-                  ? 'border-b-2 border-eorzea-gold text-eorzea-goldBright'
-                  : 'text-eorzea-muted hover:text-eorzea-ivory'
-              }`}
-            >
-              <Users className="h-3.5 w-3.5" />
-              成員與混音 ({members.length})
-            </button>
-          </div>
+          <aside className="flex h-72 w-full shrink-0 flex-col border-t border-eorzea-border bg-eorzea-surface/80 lg:h-full lg:w-80 lg:border-t-0 lg:border-l xl:w-88">
+            <div className="grid grid-cols-2 border-b border-eorzea-border text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => setRightTab('chat')}
+                className={`relative flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
+                  rightTab === 'chat'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                合奏聊天室
+                <AnimatePresence>
+                  {unreadChatCount > 0 && rightTab !== 'chat' && (
+                    <m.span
+                      key={unreadChatCount}
+                      initial={{ scale: 0.5, opacity: 0 }}
+                      animate={{ scale: [1.32, 0.94, 1], opacity: 1 }}
+                      exit={{ scale: 0.5, opacity: 0 }}
+                      transition={SPRING_SNAPPY}
+                      className="rounded-full bg-eorzea-gold px-1.5 text-[10px] font-bold tabular-nums leading-4 text-eorzea-bg"
+                    >
+                      {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                    </m.span>
+                  )}
+                </AnimatePresence>
+                {rightTab === 'chat' && <TabIndicator layoutId="room-right-tab" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRightTab('mixer')}
+                className={`relative flex items-center justify-center gap-1.5 py-2.5 transition-colors duration-150 ${
+                  rightTab === 'mixer'
+                    ? 'text-eorzea-goldBright'
+                    : 'text-eorzea-muted hover:text-eorzea-ivory'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                成員與混音 ({members.length})
+                {rightTab === 'mixer' && <TabIndicator layoutId="room-right-tab" />}
+              </button>
+            </div>
 
-          {rightTab === 'chat' ? (
-            <ChatPanel
-              messages={messages}
-              soundConfig={chatSoundConfig}
-              onChangeSoundConfig={handleChangeChatSoundConfig}
-              onPreviewSound={handlePreviewChatSound}
-              onSend={(text, kind) => wsRef.current?.send({ type: 'chat:send', text, kind })}
-            />
-          ) : (
-            <MemberMixer
-              members={members}
-              selfId={selfId}
-              isRoomLocked={Boolean(settings?.isLocked)}
-              sfInfo={sfInfo}
-              roomSoundFont={roomSoundFont}
-              activityLevels={activityLevels}
-              mixerMap={mixerMap}
-              onChangeMixer={handleChangeMixer}
-              onChangeMyRole={(role: MemberRole) => wsRef.current?.send({ type: 'member:set_role', role })}
-              onKick={(targetId) => wsRef.current?.send({ type: 'host:kick', targetId })}
-              onTransferHost={(targetId) => wsRef.current?.send({ type: 'host:transfer', targetId })}
-              onToggleLock={() =>
-                wsRef.current?.send({
-                  type: 'room:update_settings',
-                  isLocked: !settings?.isLocked,
-                })
-              }
-            />
-          )}
-        </aside>
+            <AnimatePresence mode="wait" initial={false}>
+              {rightTab === 'chat' ? (
+                <m.div
+                  key="right-chat"
+                  variants={tabPanelVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
+                  <ChatPanel
+                    messages={messages}
+                    soundConfig={chatSoundConfig}
+                    onChangeSoundConfig={handleChangeChatSoundConfig}
+                    onPreviewSound={handlePreviewChatSound}
+                    onSend={(text, kind) => wsRef.current?.send({ type: 'chat:send', text, kind })}
+                  />
+                </m.div>
+              ) : (
+                <m.div
+                  key="right-mixer"
+                  variants={tabPanelVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
+                  <MemberMixer
+                    members={members}
+                    selfId={selfId}
+                    isRoomLocked={Boolean(settings?.isLocked)}
+                    sfInfo={sfInfo}
+                    roomSoundFont={roomSoundFont}
+                    activityLevels={activityLevels}
+                    mixerMap={mixerMap}
+                    onChangeMixer={handleChangeMixer}
+                    onChangeMyRole={(role: MemberRole) => wsRef.current?.send({ type: 'member:set_role', role })}
+                    onKick={(targetId) => wsRef.current?.send({ type: 'host:kick', targetId })}
+                    onTransferHost={(targetId) => wsRef.current?.send({ type: 'host:transfer', targetId })}
+                    onToggleLock={() =>
+                      wsRef.current?.send({
+                        type: 'room:update_settings',
+                        isLocked: !settings?.isLocked,
+                      })
+                    }
+                  />
+                </m.div>
+              )}
+            </AnimatePresence>
+          </aside>
+        </m.div>
       </div>
 
       {/* Bottom Collapsible Virtual Keyboard */}
@@ -2290,22 +2408,23 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
       />
 
       {/* Blocking Modal when Server Restarted or Room Closed after Reconnect */}
-      {roomClosedNotice && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-md rounded-lg border border-eorzea-gold/60 bg-eorzea-surface p-6 shadow-2xl">
+      <AnimatedModal
+        open={Boolean(roomClosedNotice)}
+        backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        ariaLabel="房間連線狀態通知"
+        panelClassName="w-full max-w-md rounded-lg border border-eorzea-gold/60 bg-eorzea-surface p-6 shadow-2xl"
+      >
+        {displayRoomClosedNotice && (
+          <>
             <div className="flex items-start gap-3">
               <div
                 className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-md border ${
-                  roomClosedNotice.reason === 'server_restarted'
+                  displayRoomClosedNotice.reason === 'server_restarted'
                     ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
                     : 'border-red-500/50 bg-red-500/15 text-red-300'
                 }`}
               >
-                {roomClosedNotice.reason === 'server_restarted' ? (
+                {displayRoomClosedNotice.reason === 'server_restarted' ? (
                   <RefreshCw className="h-5 w-5" />
                 ) : (
                   <AlertTriangle className="h-5 w-5" />
@@ -2313,21 +2432,21 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
               </div>
               <div className="min-w-0">
                 <h2 className="font-display text-lg font-bold text-eorzea-goldBright">
-                  {roomClosedNotice.reason === 'server_restarted'
+                  {displayRoomClosedNotice.reason === 'server_restarted'
                     ? '伺服器已重新啟動'
-                    : roomClosedNotice.reason === 'room_not_found'
+                    : displayRoomClosedNotice.reason === 'room_not_found'
                       ? '合奏房間已關閉'
                       : '無法重新加入房間'}
                 </h2>
                 <p className="mt-1.5 text-sm leading-relaxed text-eorzea-ivory/90">
-                  {roomClosedNotice.reason === 'server_restarted'
+                  {displayRoomClosedNotice.reason === 'server_restarted'
                     ? `伺服器已完成重新啟動，原本的合奏房間「${settings?.name ?? roomCode}」（#${roomCode}）因重啟已關閉。`
-                    : roomClosedNotice.reason === 'room_not_found'
+                    : displayRoomClosedNotice.reason === 'room_not_found'
                       ? `已重新連上伺服器，但原本的合奏房間「${settings?.name ?? roomCode}」（#${roomCode}）已不存在或已關閉。`
-                      : roomClosedNotice.message}
+                      : displayRoomClosedNotice.message}
                 </p>
                 <p className="mt-2 text-xs leading-relaxed text-eorzea-muted">
-                  {roomClosedNotice.reason === 'server_restarted' && isHost
+                  {displayRoomClosedNotice.reason === 'server_restarted' && isHost
                     ? '你是原房間的房主，可以直接以原本的設定建立新房間（將產生新的房間代碼），或先返回合奏大廳。'
                     : '請返回合奏大廳，等待房主重新開設房間或加入其他合奏房間。'}
                 </p>
@@ -2345,7 +2464,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
                 type="button"
                 onClick={handleLeaveRoom}
                 className={`flex items-center justify-center gap-1.5 rounded px-4 py-2 text-sm font-semibold transition-colors duration-150 ${
-                  roomClosedNotice.reason === 'server_restarted' && isHost
+                  displayRoomClosedNotice.reason === 'server_restarted' && isHost
                     ? 'border border-eorzea-border bg-eorzea-bg/60 text-eorzea-ivory hover:border-eorzea-gold/60'
                     : 'bg-eorzea-gold text-eorzea-bg hover:bg-eorzea-goldBright'
                 }`}
@@ -2354,7 +2473,7 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
                 返回合奏大廳
               </button>
 
-              {roomClosedNotice.reason === 'server_restarted' && isHost && (
+              {displayRoomClosedNotice.reason === 'server_restarted' && isHost && (
                 <button
                   type="button"
                   disabled={recreatingRoom}
@@ -2370,42 +2489,49 @@ export function RoomPage({ roomCode, nickname, initialPassword, onLeave, onEnter
                 </button>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </AnimatedModal>
 
       {/* Non-intrusive Status & SoundFont Sync Toast */}
-      {syncToast && (
-        <div
-          role="status"
-          className={`fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm ${
-            syncToast.variant === 'emerald'
-              ? 'border-emerald-500/60 bg-eorzea-surface/95'
-              : syncToast.variant === 'amber'
-                ? 'border-amber-500/60 bg-eorzea-surface/95'
-                : 'border-eorzea-gold/60 bg-eorzea-surface/95'
-          }`}
-        >
-          {syncToast.variant === 'emerald' ? (
-            <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
-          ) : (
-            <Radio
-              className={`h-4 w-4 shrink-0 ${
-                syncToast.variant === 'amber' ? 'text-amber-300' : 'text-eorzea-goldBright'
-              }`}
-            />
-          )}
-          <span className="leading-snug">{syncToast.message}</span>
-          <button
-            type="button"
-            aria-label="關閉通知"
-            onClick={() => setSyncToast(null)}
-            className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+      <AnimatePresence>
+        {syncToast && (
+          <m.div
+            key={`${syncToast.variant}-${syncToast.message}`}
+            role="status"
+            variants={toastVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className={`fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm ${
+              syncToast.variant === 'emerald'
+                ? 'border-emerald-500/60 bg-eorzea-surface/95'
+                : syncToast.variant === 'amber'
+                  ? 'border-amber-500/60 bg-eorzea-surface/95'
+                  : 'border-eorzea-gold/60 bg-eorzea-surface/95'
+            }`}
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            {syncToast.variant === 'emerald' ? (
+              <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : (
+              <Radio
+                className={`h-4 w-4 shrink-0 ${
+                  syncToast.variant === 'amber' ? 'text-amber-300' : 'text-eorzea-goldBright'
+                }`}
+              />
+            )}
+            <span className="leading-snug">{syncToast.message}</span>
+            <button
+              type="button"
+              aria-label="關閉通知"
+              onClick={() => setSyncToast(null)}
+              className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

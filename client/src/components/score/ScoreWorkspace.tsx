@@ -1136,34 +1136,6 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
             <Upload className="h-3.5 w-3.5" />
             開啟樂譜曲單與上傳
           </button>
-
-          <ScoreQueueDrawer
-            open={queueOpen}
-            roomCode={roomCode}
-            selfId={selfId}
-            isHost={isHost}
-            canControl={canControl}
-            allowAllControl={scoreState.playback.allowAllControl}
-            queue={scoreState.queue}
-            activeScoreId={scoreState.activeScoreId}
-            omrStatus={omrStatus}
-            onClose={() => setQueueOpen(false)}
-            onSelectScore={onSelectScore}
-            onRemoveScore={onRemoveScore}
-            onToggleAllowAllControl={onToggleAllowAllControl}
-            onEditJianpu={(id) => {
-              setQueueOpen(false);
-              setEditingJianpuScoreId(id);
-            }}
-          />
-
-          <JianpuCorrectionModal
-            open={Boolean(editingJianpuScoreId)}
-            roomCode={roomCode}
-            selfId={selfId}
-            scoreId={editingJianpuScoreId}
-            onClose={() => setEditingJianpuScoreId(null)}
-          />
         </div>
       ) : (
         <>
@@ -1759,36 +1731,36 @@ export function ScoreWorkspace(props: ScoreWorkspaceProps) {
               />
             )}
           </div>
-
-          <ScoreQueueDrawer
-            open={queueOpen}
-            roomCode={roomCode}
-            selfId={selfId}
-            isHost={isHost}
-            canControl={canControl}
-            allowAllControl={scoreState.playback.allowAllControl}
-            queue={scoreState.queue}
-            activeScoreId={scoreState.activeScoreId}
-            omrStatus={omrStatus}
-            onClose={() => setQueueOpen(false)}
-            onSelectScore={onSelectScore}
-            onRemoveScore={onRemoveScore}
-            onToggleAllowAllControl={onToggleAllowAllControl}
-            onEditJianpu={(id) => {
-              setQueueOpen(false);
-              setEditingJianpuScoreId(id);
-            }}
-          />
-
-          <JianpuCorrectionModal
-            open={Boolean(editingJianpuScoreId)}
-            roomCode={roomCode}
-            selfId={selfId}
-            scoreId={editingJianpuScoreId}
-            onClose={() => setEditingJianpuScoreId(null)}
-          />
         </>
       )}
+
+      <ScoreQueueDrawer
+        open={queueOpen}
+        roomCode={roomCode}
+        selfId={selfId}
+        isHost={isHost}
+        canControl={canControl}
+        allowAllControl={scoreState.playback.allowAllControl}
+        queue={scoreState.queue}
+        activeScoreId={scoreState.activeScoreId}
+        omrStatus={omrStatus}
+        onClose={() => setQueueOpen(false)}
+        onSelectScore={onSelectScore}
+        onRemoveScore={onRemoveScore}
+        onToggleAllowAllControl={onToggleAllowAllControl}
+        onEditJianpu={(id) => {
+          setQueueOpen(false);
+          setEditingJianpuScoreId(id);
+        }}
+      />
+
+      <JianpuCorrectionModal
+        open={Boolean(editingJianpuScoreId)}
+        roomCode={roomCode}
+        selfId={selfId}
+        scoreId={editingJianpuScoreId}
+        onClose={() => setEditingJianpuScoreId(null)}
+      />
     </div>
   );
 }

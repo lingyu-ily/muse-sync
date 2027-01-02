@@ -18,6 +18,7 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
+import { AnimatedModal } from '../motion/AnimatedModal.js';
 
 interface JianpuCorrectionModalProps {
   open: boolean;
@@ -122,15 +123,13 @@ export function JianpuCorrectionModal(props: JianpuCorrectionModalProps) {
     return Array.from(new Set([...parserWarnings, ...serverWarnings])).slice(0, 10);
   }, [validation.warnings, serverWarnings]);
 
-  if (!open || !scoreId) return null;
-
   const handleHeaderChange = (patch: { title?: string; key?: string; time?: string; tempo?: number }) => {
     setSaveError(null);
     setJianpuText((prev) => updateJianpuHeader(prev, patch));
   };
 
   const handleSave = async () => {
-    if (!validation.valid || saving) return;
+    if (!validation.valid || saving || !scoreId) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -172,18 +171,16 @@ export function JianpuCorrectionModal(props: JianpuCorrectionModalProps) {
     : '4/4';
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 backdrop-blur-xs sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="簡譜快速校正"
+    <AnimatedModal
+      open={Boolean(open && scoreId)}
+      onBackdropClick={onClose}
+      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 backdrop-blur-xs sm:p-4"
+      ariaLabel="簡譜快速校正"
+      panelClassName={`flex h-[90vh] w-full flex-col overflow-hidden rounded-lg border border-eorzea-border bg-eorzea-surface shadow-2xl ${
+        hasPreview ? 'max-w-6xl' : 'max-w-3xl'
+      }`}
     >
-      <div
-        className={`flex h-[90vh] w-full flex-col overflow-hidden rounded-lg border border-eorzea-border bg-eorzea-surface shadow-2xl ${
-          hasPreview ? 'max-w-6xl' : 'max-w-3xl'
-        }`}
-      >
-        {/* Top Bar */}
+      {/* Top Bar */}
         <div className="flex items-center justify-between border-b border-eorzea-border px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
             <FileText className="h-4 w-4 shrink-0 text-eorzea-goldBright" />
@@ -546,7 +543,6 @@ export function JianpuCorrectionModal(props: JianpuCorrectionModalProps) {
             </div>
           </>
         )}
-      </div>
-    </div>
+    </AnimatedModal>
   );
 }

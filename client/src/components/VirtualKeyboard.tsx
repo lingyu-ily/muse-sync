@@ -6,10 +6,12 @@ import {
   resolveVelocity,
   type VelocityConfig,
 } from '@muse-sync/shared';
-import { ChevronDown, ChevronUp, Keyboard } from 'lucide-react';
+import { ChevronDown, Keyboard } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
 import { getKeyHintForMidiNote, type KeybindingConfig } from '../input/keyboardMap.js';
 import type { KeyGuideInfo } from '../score/followEngine.js';
 import { computeKeyLayout } from '../score/keyboardGeometry.js';
+import { COLLAPSE_ENTER, COLLAPSE_EXIT } from '../motion/presets.js';
 
 interface VirtualKeyboardProps {
   /** Map of midiNote -> array of player colors currently holding that note */
@@ -127,7 +129,9 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
             onClick={() => setCollapsed((c) => !c)}
             className="flex items-center gap-1 font-medium text-eorzea-ivory hover:text-eorzea-goldBright"
           >
-            {collapsed ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            <ChevronDown
+              className={`h-4 w-4 transition-transform duration-200 ${collapsed ? 'rotate-180' : ''}`}
+            />
             虛擬鋼琴鍵盤
           </button>
           <span className="hidden text-[11px] text-eorzea-muted sm:inline">
@@ -173,15 +177,23 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
         </div>
       </div>
 
-      {!collapsed && (
-        <div
-          ref={scrollRef}
-          onScroll={() => {
-            if (syncingScrollRef.current || !scrollRef.current) return;
-            onScrollHorizontal?.(scrollRef.current.scrollLeft);
-          }}
-          className="overflow-x-auto px-2 pb-2"
-        >
+      <AnimatePresence initial={false}>
+        {!collapsed && (
+          <m.div
+            key="virtual-keyboard-body"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1, transition: COLLAPSE_ENTER }}
+            exit={{ height: 0, opacity: 0, transition: COLLAPSE_EXIT }}
+            className="overflow-hidden"
+          >
+            <div
+              ref={scrollRef}
+              onScroll={() => {
+                if (syncingScrollRef.current || !scrollRef.current) return;
+                onScrollHorizontal?.(scrollRef.current.scrollLeft);
+              }}
+              className="overflow-x-auto px-2 pb-2"
+            >
           <div
             className="relative mx-auto h-36 select-none"
             style={{ minWidth: `${minWidthPx}px` }}
@@ -307,8 +319,10 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
               );
             })}
           </div>
-        </div>
-      )}
+            </div>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

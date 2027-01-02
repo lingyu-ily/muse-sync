@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { getInstrument, type FfxivInstrumentId, type RoomSummary } from '@muse-sync/shared';
 import { ArrowRight, Keyboard, Lock, Music, Plus, RefreshCw, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
 import { BrandLogo } from '../components/BrandLogo.js';
 import { ConnectionBanner } from '../components/ConnectionBanner.js';
 import { KeybindingModal } from '../components/KeybindingModal.js';
+import { AnimatedModal } from '../components/motion/AnimatedModal.js';
+import {
+  EXIT_FAST,
+  SPRING_SNAPPY,
+  bannerVariants,
+  staggerContainerVariants,
+  staggerItemVariants,
+  tabPanelVariants,
+  toastVariants,
+} from '../motion/presets.js';
 import {
   loadKeybindingConfig,
   saveKeybindingConfig,
@@ -33,6 +44,11 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
 
   // Password prompt for locked/password-protected room from list
   const [pwPromptRoom, setPwPromptRoom] = useState<RoomSummary | null>(null);
+  const lastPwPromptRoomRef = useRef<RoomSummary | null>(null);
+  if (pwPromptRoom) {
+    lastPwPromptRoomRef.current = pwPromptRoom;
+  }
+  const displayPwPromptRoom = pwPromptRoom ?? lastPwPromptRoomRef.current;
   const [pwInput, setPwInput] = useState('');
 
   // Local keybinding settings accessible directly from the lobby
@@ -313,9 +329,17 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
         }}
       />
 
-      <main className="mx-auto max-w-6xl px-5 py-8">
+      <m.main
+        variants={staggerContainerVariants}
+        initial="hidden"
+        animate="visible"
+        className="mx-auto max-w-6xl px-5 py-8"
+      >
         {/* Direct action strip: Join by code + Create room */}
-        <section className="flex flex-col justify-between gap-6 border-b border-eorzea-border/70 pb-8 lg:flex-row lg:items-end">
+        <m.section
+          variants={staggerItemVariants}
+          className="flex flex-col justify-between gap-6 border-b border-eorzea-border/70 pb-8 lg:flex-row lg:items-end"
+        >
           <div className="max-w-xl">
             <h1 className="font-display text-3xl font-bold tracking-tight text-eorzea-ivory sm:text-4xl">
               即時線上合奏大廳
@@ -353,16 +377,27 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
               建立合奏房間
             </button>
           </div>
-        </section>
+        </m.section>
 
-        {error && (
-          <div className="mt-4 rounded border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-300">
-            {error}
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {error && (
+            <m.div
+              key="lobby-error"
+              variants={bannerVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              className="overflow-hidden"
+            >
+              <div className="mt-4 rounded border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-300">
+                {error}
+              </div>
+            </m.div>
+          )}
+        </AnimatePresence>
 
         {/* Public Room Directory */}
-        <section className="mt-8">
+        <m.section variants={staggerItemVariants} className="mt-8">
           <div className="flex items-center justify-between pb-4">
             <h2 className="text-lg font-semibold text-eorzea-ivory">公開演奏房間</h2>
             <button
@@ -375,77 +410,102 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
             </button>
           </div>
 
-          {rooms.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-eorzea-border bg-eorzea-surface/40 px-6 py-16 text-center">
-              <Music className="h-8 w-8 text-eorzea-goldDim" />
-              <p className="mt-3 text-base font-medium text-eorzea-ivory">目前尚未有公開演奏中的房間</p>
-              <p className="mt-1 text-sm text-eorzea-muted">
-                點擊右上角「建立合奏房間」，邀請夥伴一起合奏吧。
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-eorzea-border/70 border-y border-eorzea-border/70">
-              {rooms.map((room) => {
-                const uniqueInsts = Array.from(new Set(room.instruments)).slice(0, 5);
-                const full = room.memberCount >= room.maxPlayers;
+          <AnimatePresence mode="wait" initial={false}>
+            {rooms.length === 0 ? (
+              <m.div
+                key="empty-rooms"
+                variants={tabPanelVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="flex flex-col items-center justify-center rounded-lg border border-dashed border-eorzea-border bg-eorzea-surface/40 px-6 py-16 text-center"
+              >
+                <Music className="h-8 w-8 text-eorzea-goldDim" />
+                <p className="mt-3 text-base font-medium text-eorzea-ivory">目前尚未有公開演奏中的房間</p>
+                <p className="mt-1 text-sm text-eorzea-muted">
+                  點擊右上角「建立合奏房間」，邀請夥伴一起合奏吧。
+                </p>
+              </m.div>
+            ) : (
+              <m.div
+                key="room-list"
+                variants={tabPanelVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="divide-y divide-eorzea-border/70 border-y border-eorzea-border/70"
+              >
+                <AnimatePresence initial={false}>
+                  {rooms.map((room) => {
+                    const uniqueInsts = Array.from(new Set(room.instruments)).slice(0, 5);
+                    const full = room.memberCount >= room.maxPlayers;
 
-                return (
-                  <div
-                    key={room.code}
-                    className="flex flex-col justify-between gap-4 py-4 transition-colors duration-150 hover:bg-eorzea-surface/45 sm:flex-row sm:items-center sm:px-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2.5">
-                        <span className="truncate text-base font-semibold text-eorzea-ivory">
-                          {room.name}
-                        </span>
-                        <span className="tabular-nums text-xs text-eorzea-goldDim">#{room.code}</span>
-                        {(room.hasPassword || room.isLocked) && (
-                          <Lock className="h-3.5 w-3.5 text-amber-400" aria-label="需要密碼或已鎖定" />
-                        )}
-                      </div>
-                      <p className="truncate text-sm text-eorzea-muted">
-                        {uniqueInsts.length > 0
-                          ? `演奏中樂器：${uniqueInsts
-                              .map((id) => getInstrument(id as FfxivInstrumentId).nameZh)
-                              .join('、')}`
-                          : '目前為聽眾或準備階段'}
-                      </p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-5">
-                      <div className="flex items-center gap-1.5 text-sm text-eorzea-muted">
-                        <Users className="h-4 w-4 text-eorzea-gold" />
-                        <span className="tabular-nums font-medium text-eorzea-ivory">
-                          {room.memberCount} / {room.maxPlayers}
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={full || room.isLocked}
-                        onClick={() => {
-                          if (room.hasPassword) {
-                            setPwPromptRoom(room);
-                            setPwInput('');
-                          } else {
-                            onEnterRoom(room.code);
-                          }
-                        }}
-                        className="rounded border border-eorzea-gold/60 bg-eorzea-gold/10 px-4 py-1.5 text-sm font-medium text-eorzea-goldBright transition-colors duration-150 hover:bg-eorzea-gold hover:text-eorzea-bg disabled:cursor-not-allowed disabled:opacity-40"
+                    return (
+                      <m.div
+                        key={room.code}
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0, transition: SPRING_SNAPPY }}
+                        exit={{ opacity: 0, y: -6, transition: EXIT_FAST }}
+                        whileHover={{ x: 3, transition: SPRING_SNAPPY }}
+                        className="flex flex-col justify-between gap-4 py-4 transition-colors duration-150 hover:bg-eorzea-surface/45 sm:flex-row sm:items-center sm:px-3"
                       >
-                        {room.isLocked ? '已鎖定' : full ? '已滿員' : '加入合奏'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2.5">
+                            <span className="truncate text-base font-semibold text-eorzea-ivory">
+                              {room.name}
+                            </span>
+                            <span className="tabular-nums text-xs text-eorzea-goldDim">#{room.code}</span>
+                            {(room.hasPassword || room.isLocked) && (
+                              <Lock className="h-3.5 w-3.5 text-amber-400" aria-label="需要密碼或已鎖定" />
+                            )}
+                          </div>
+                          <p className="truncate text-sm text-eorzea-muted">
+                            {uniqueInsts.length > 0
+                              ? `演奏中樂器：${uniqueInsts
+                                  .map((id) => getInstrument(id as FfxivInstrumentId).nameZh)
+                                  .join('、')}`
+                              : '目前為聽眾或準備階段'}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-5">
+                          <div className="flex items-center gap-1.5 text-sm text-eorzea-muted">
+                            <Users className="h-4 w-4 text-eorzea-gold" />
+                            <span className="tabular-nums font-medium text-eorzea-ivory">
+                              {room.memberCount} / {room.maxPlayers}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={full || room.isLocked}
+                            onClick={() => {
+                              if (room.hasPassword) {
+                                setPwPromptRoom(room);
+                                setPwInput('');
+                              } else {
+                                onEnterRoom(room.code);
+                              }
+                            }}
+                            className="rounded border border-eorzea-gold/60 bg-eorzea-gold/10 px-4 py-1.5 text-sm font-medium text-eorzea-goldBright transition-colors duration-150 hover:bg-eorzea-gold hover:text-eorzea-bg disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {room.isLocked ? '已鎖定' : full ? '已滿員' : '加入合奏'}
+                          </button>
+                        </div>
+                      </m.div>
+                    );
+                  })}
+                </AnimatePresence>
+              </m.div>
+            )}
+          </AnimatePresence>
+        </m.section>
 
         {/* Feature Overview Strip (clean typographic grid, zero card cages) */}
-        <section className="mt-12 grid gap-8 border-t border-eorzea-border/60 pt-8 md:grid-cols-3">
+        <m.section
+          variants={staggerItemVariants}
+          className="mt-12 grid gap-8 border-t border-eorzea-border/60 pt-8 md:grid-cols-3"
+        >
           <div>
             <h3 className="text-base font-semibold text-eorzea-goldBright">完整 28 種 FFXIV 樂器</h3>
             <p className="mt-1.5 text-sm leading-relaxed text-eorzea-muted">
@@ -464,124 +524,134 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
               內建 FFXIV 風格準備確認、倒數預備拍與共用節拍器，並可獨立調整每位團員音量、獨奏監聽及匯出 WAV/WebM 錄音。
             </p>
           </div>
-        </section>
-      </main>
+        </m.section>
+      </m.main>
 
       {/* Create Room Modal */}
-      {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-eorzea-border pb-3">
-              <h2 className="font-display text-lg font-bold text-eorzea-goldBright">建立合奏房間</h2>
-              <button
-                type="button"
-                onClick={() => setCreateOpen(false)}
-                className="rounded p-1 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-ivory"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+      <AnimatedModal
+        open={createOpen}
+        onBackdropClick={() => setCreateOpen(false)}
+        ariaLabelledBy="create-room-modal-title"
+        panelClassName="w-full max-w-md rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-eorzea-border pb-3">
+          <h2 id="create-room-modal-title" className="font-display text-lg font-bold text-eorzea-goldBright">
+            建立合奏房間
+          </h2>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(false)}
+            className="rounded p-1 text-eorzea-muted hover:bg-eorzea-elevated hover:text-eorzea-ivory"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
 
-            <form onSubmit={handleCreateRoom} className="mt-4 space-y-4 text-sm">
-              <div>
-                <label className="block text-eorzea-muted" htmlFor="room-name-input">
-                  房間名稱
-                </label>
-                <input
-                  id="room-name-input"
-                  type="text"
-                  maxLength={40}
-                  value={roomName}
-                  onChange={(e) => setRoomName(e.target.value)}
-                  placeholder="例如：海都廣場晚間合奏"
-                  className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-2 text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
-                />
-              </div>
+        <form onSubmit={handleCreateRoom} className="mt-4 space-y-4 text-sm">
+          <div>
+            <label className="block text-eorzea-muted" htmlFor="room-name-input">
+              房間名稱
+            </label>
+            <input
+              id="room-name-input"
+              type="text"
+              maxLength={40}
+              value={roomName}
+              onChange={(e) => setRoomName(e.target.value)}
+              placeholder="例如：海都廣場晚間合奏"
+              className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-2 text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
+            />
+          </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-eorzea-muted">房間可見度</label>
-                  <div className="mt-1 grid grid-cols-2 rounded border border-eorzea-border bg-eorzea-bg p-0.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setIsPublic(true)}
-                      className={`rounded py-1.5 font-medium ${
-                        isPublic ? 'bg-eorzea-gold/25 text-eorzea-goldBright' : 'text-eorzea-muted'
-                      }`}
-                    >
-                      公開大廳
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsPublic(false)}
-                      className={`rounded py-1.5 font-medium ${
-                        !isPublic ? 'bg-eorzea-gold/25 text-eorzea-goldBright' : 'text-eorzea-muted'
-                      }`}
-                    >
-                      私密代碼
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-eorzea-muted" htmlFor="max-players-input">
-                    人數上限（2–16）
-                  </label>
-                  <input
-                    id="max-players-input"
-                    type="number"
-                    min={2}
-                    max={16}
-                    value={maxPlayers}
-                    onChange={(e) => setMaxPlayers(Number(e.target.value))}
-                    className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-1.5 tabular-nums text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-eorzea-muted" htmlFor="room-password-input">
-                  房間密碼（選填，留空則免密碼）
-                </label>
-                <input
-                  id="room-password-input"
-                  type="password"
-                  maxLength={32}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="輸入密碼保護此房間"
-                  className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-2 text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-eorzea-muted">房間可見度</label>
+              <div className="mt-1 grid grid-cols-2 rounded border border-eorzea-border bg-eorzea-bg p-0.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(false)}
-                  className="rounded border border-eorzea-border px-4 py-2 text-eorzea-muted hover:text-eorzea-ivory"
+                  onClick={() => setIsPublic(true)}
+                  className={`rounded py-1.5 font-medium ${
+                    isPublic ? 'bg-eorzea-gold/25 text-eorzea-goldBright' : 'text-eorzea-muted'
+                  }`}
                 >
-                  取消
+                  公開大廳
                 </button>
                 <button
-                  type="submit"
-                  disabled={creating}
-                  className="rounded bg-eorzea-gold px-5 py-2 font-semibold text-eorzea-bg hover:bg-eorzea-goldBright disabled:opacity-50"
+                  type="button"
+                  onClick={() => setIsPublic(false)}
+                  className={`rounded py-1.5 font-medium ${
+                    !isPublic ? 'bg-eorzea-gold/25 text-eorzea-goldBright' : 'text-eorzea-muted'
+                  }`}
                 >
-                  {creating ? '建立中...' : '建立並進入'}
+                  私密代碼
                 </button>
               </div>
-            </form>
+            </div>
+
+            <div>
+              <label className="block text-eorzea-muted" htmlFor="max-players-input">
+                人數上限（2–16）
+              </label>
+              <input
+                id="max-players-input"
+                type="number"
+                min={2}
+                max={16}
+                value={maxPlayers}
+                onChange={(e) => setMaxPlayers(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-1.5 tabular-nums text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
+              />
+            </div>
           </div>
-        </div>
-      )}
+
+          <div>
+            <label className="block text-eorzea-muted" htmlFor="room-password-input">
+              房間密碼（選填，留空則免密碼）
+            </label>
+            <input
+              id="room-password-input"
+              type="password"
+              maxLength={32}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="輸入密碼保護此房間"
+              className="mt-1 w-full rounded border border-eorzea-border bg-eorzea-bg px-3 py-2 text-eorzea-ivory focus:border-eorzea-gold focus:outline-none"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="rounded border border-eorzea-border px-4 py-2 text-eorzea-muted hover:text-eorzea-ivory"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={creating}
+              className="rounded bg-eorzea-gold px-5 py-2 font-semibold text-eorzea-bg hover:bg-eorzea-goldBright disabled:opacity-50"
+            >
+              {creating ? '建立中...' : '建立並進入'}
+            </button>
+          </div>
+        </form>
+      </AnimatedModal>
 
       {/* Password Prompt Modal */}
-      {pwPromptRoom && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl">
-            <h2 className="font-display text-lg font-bold text-eorzea-goldBright">輸入房間密碼</h2>
+      <AnimatedModal
+        open={Boolean(pwPromptRoom)}
+        onBackdropClick={() => setPwPromptRoom(null)}
+        ariaLabelledBy="pw-prompt-modal-title"
+        panelClassName="w-full max-w-sm rounded-lg border border-eorzea-gold/50 bg-eorzea-surface p-6 shadow-2xl"
+      >
+        {displayPwPromptRoom && (
+          <>
+            <h2 id="pw-prompt-modal-title" className="font-display text-lg font-bold text-eorzea-goldBright">
+              輸入房間密碼
+            </h2>
             <p className="mt-1 text-sm text-eorzea-muted">
-              房間「{pwPromptRoom.name}」(#{pwPromptRoom.code}) 設有密碼保護。
+              房間「{displayPwPromptRoom.name}」(#{displayPwPromptRoom.code}) 設有密碼保護。
             </p>
             <form onSubmit={handleJoinWithPassword} className="mt-4 space-y-4">
               <input
@@ -608,9 +678,9 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </AnimatedModal>
       <KeybindingModal
         open={keybindingModalOpen}
         onClose={() => setKeybindingModalOpen(false)}
@@ -619,23 +689,30 @@ export function LobbyPage({ nickname, onChangeNickname, onEnterRoom }: LobbyPage
       />
 
       {/* Server Restarted / Reconnected Toast */}
-      {recoveryToast && (
-        <div
-          role="status"
-          className="fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border border-emerald-500/60 bg-eorzea-surface/95 px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm"
-        >
-          <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
-          <span className="leading-snug">{recoveryToast}</span>
-          <button
-            type="button"
-            aria-label="關閉連線通知"
-            onClick={() => setRecoveryToast(null)}
-            className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+      <AnimatePresence>
+        {recoveryToast && (
+          <m.div
+            key="lobby-recovery-toast"
+            role="status"
+            variants={toastVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="fixed right-4 bottom-4 z-40 flex max-w-md items-center gap-2 rounded-lg border border-emerald-500/60 bg-eorzea-surface/95 px-3.5 py-2.5 text-xs text-eorzea-ivory shadow-xl backdrop-blur-sm"
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="leading-snug">{recoveryToast}</span>
+            <button
+              type="button"
+              aria-label="關閉連線通知"
+              onClick={() => setRecoveryToast(null)}
+              className="ml-1 shrink-0 rounded p-0.5 text-eorzea-muted hover:text-eorzea-ivory"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

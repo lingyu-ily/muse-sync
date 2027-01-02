@@ -36,6 +36,10 @@ import {
   getSoundFontStorageSummary,
   type SoundFontStorageSummary,
 } from '../audio/soundfontStorage.js';
+import { AnimatePresence, m } from 'motion/react';
+import { AnimatedModal } from './motion/AnimatedModal.js';
+import { TabIndicator } from './motion/TabIndicator.js';
+import { bannerVariants, tabPanelVariants } from '../motion/presets.js';
 
 interface SoundFontModalProps {
   open: boolean;
@@ -180,8 +184,6 @@ export function SoundFontModal({
       local: items.filter((i) => i.tier === 'server-local'),
     };
   }, [catalog]);
-
-  if (!open) return null;
 
   const handleSelectCatalog = async (entry: SoundFontCatalogEntry) => {
     if (isLockedByHost) return;
@@ -546,19 +548,14 @@ export function SoundFontModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-6"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <AnimatedModal
+      open={open}
+      onBackdropClick={onClose}
+      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-6"
+      ariaLabelledBy="soundfont-modal-title"
+      panelClassName="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-eorzea-gold/40 bg-eorzea-surface text-eorzea-ivory shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="soundfont-modal-title"
-        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-eorzea-gold/40 bg-eorzea-surface text-eorzea-ivory shadow-2xl"
-      >
-        {/* Header */}
+      {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-bg/70 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <FileAudio className="h-5 w-5 text-eorzea-goldBright" />
@@ -902,21 +899,32 @@ export function SoundFontModal({
         )}
 
         {/* Error Banner */}
-        {(actionError || sfInfo.error) && (
-          <div className="flex items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-200">
-            <span className="flex items-center gap-1.5">
-              <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
-              {actionError || sfInfo.error}
-            </span>
-            <button
-              type="button"
-              onClick={() => setActionError(null)}
-              className="text-red-300 hover:text-red-100"
+        <AnimatePresence initial={false}>
+          {(actionError || sfInfo.error) && (
+            <m.div
+              key="sf-error-banner"
+              variants={bannerVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              className="overflow-hidden border-b border-red-500/30 bg-red-500/10 text-xs text-red-200"
             >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
+              <div className="flex items-center justify-between gap-2 px-5 py-2">
+                <span className="flex items-center gap-1.5">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+                  {actionError || sfInfo.error}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  className="text-red-300 hover:text-red-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </m.div>
+          )}
+        </AnimatePresence>
 
         {/* Tabs */}
         <div className="flex items-center justify-between border-b border-eorzea-border px-5 text-xs">
@@ -924,28 +932,30 @@ export function SoundFontModal({
             <button
               type="button"
               onClick={() => setTab('catalog')}
-              className={`flex items-center gap-1.5 border-b-2 px-3 py-2.5 font-semibold transition-colors ${
+              className={`relative flex items-center gap-1.5 px-3 py-2.5 font-semibold transition-colors ${
                 tab === 'catalog'
-                  ? 'border-eorzea-gold text-eorzea-goldBright'
-                  : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                  ? 'text-eorzea-goldBright'
+                  : 'text-eorzea-muted hover:text-eorzea-ivory'
               }`}
             >
               <Music className="h-3.5 w-3.5" />
               精選與旗艦音色庫
               {catalog && <span className="tabular-nums opacity-75">({catalog.items.length})</span>}
+              {tab === 'catalog' && <TabIndicator layoutId="soundfont-modal-tab" />}
             </button>
             <button
               type="button"
               onClick={() => setTab('custom')}
-              className={`flex items-center gap-1.5 border-b-2 px-3 py-2.5 font-semibold transition-colors ${
+              className={`relative flex items-center gap-1.5 px-3 py-2.5 font-semibold transition-colors ${
                 tab === 'custom'
-                  ? 'border-eorzea-gold text-eorzea-goldBright'
-                  : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
+                  ? 'text-eorzea-goldBright'
+                  : 'text-eorzea-muted hover:text-eorzea-ivory'
               }`}
             >
               <Upload className="h-3.5 w-3.5" />
               我的自訂音色包
               <span className="tabular-nums opacity-75">({storage.customBanks.length})</span>
+              {tab === 'custom' && <TabIndicator layoutId="soundfont-modal-tab" />}
             </button>
           </div>
 
@@ -962,6 +972,12 @@ export function SoundFontModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4">
+          <m.div
+            key={tab}
+            variants={tabPanelVariants}
+            initial="hidden"
+            animate="visible"
+          >
           {tab === 'catalog' ? (
             <div className="space-y-6">
               {/* Core Pack */}
@@ -1130,6 +1146,7 @@ export function SoundFontModal({
               )}
             </div>
           )}
+          </m.div>
         </div>
 
         {/* Footer: Cache Stats & Quick Actions */}
@@ -1166,7 +1183,6 @@ export function SoundFontModal({
             </button>
           </div>
         </div>
-      </div>
-    </div>
+    </AnimatedModal>
   );
 }

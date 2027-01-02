@@ -50,6 +50,10 @@ import {
   X,
 } from 'lucide-react';
 import { audioEngine } from '../audio/audioEngine.js';
+import { AnimatePresence, m } from 'motion/react';
+import { AnimatedModal } from './motion/AnimatedModal.js';
+import { TabIndicator } from './motion/TabIndicator.js';
+import { bannerVariants, tabPanelVariants } from '../motion/presets.js';
 
 interface KeybindingModalProps {
   open: boolean;
@@ -375,8 +379,6 @@ export function KeybindingModal({
     tab,
   ]);
 
-  if (!open) return null;
-
   const selectedCodes = getBoundCodesForOffset(effectiveNoteMap, selectedOffset);
   const selectedNoteName = offsetToNoteName(selectedOffset, baseOctave);
 
@@ -519,87 +521,89 @@ export function KeybindingModal({
   const workspaceActions = ACTION_BINDING_META.filter((m) => m.category === 'workspace');
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-6"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          setCaptureTarget(null);
-          onClose();
-        }
+    <AnimatedModal
+      open={open}
+      onBackdropClick={() => {
+        setCaptureTarget(null);
+        onClose();
       }}
+      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-6"
+      ariaLabelledBy="keybinding-modal-title"
+      panelClassName="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-eorzea-gold/40 bg-eorzea-surface text-eorzea-ivory shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="keybinding-modal-title"
-        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-eorzea-gold/40 bg-eorzea-surface text-eorzea-ivory shadow-2xl"
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-bg/70 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <Keyboard className="h-5 w-5 shrink-0 text-eorzea-goldBright" />
-            <div>
-              <h2
-                id="keybinding-modal-title"
-                className="font-display text-base font-bold text-eorzea-goldBright"
-              >
-                按鍵綁定設定
-              </h2>
-              <p className="text-xs text-eorzea-muted">
-                自訂三八度音符演奏鍵位、功能快捷鍵，並匯出或匯入設定檔與分享碼
-              </p>
-            </div>
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3 border-b border-eorzea-border bg-eorzea-bg/70 px-5 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <Keyboard className="h-5 w-5 shrink-0 text-eorzea-goldBright" />
+          <div>
+            <h2
+              id="keybinding-modal-title"
+              className="font-display text-base font-bold text-eorzea-goldBright"
+            >
+              按鍵綁定設定
+            </h2>
+            <p className="text-xs text-eorzea-muted">
+              自訂三八度音符演奏鍵位、功能快捷鍵，並匯出或匯入設定檔與分享碼
+            </p>
           </div>
-
-          <button
-            type="button"
-            aria-label="關閉按鍵綁定設定視窗"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-eorzea-muted transition-colors duration-150 hover:bg-eorzea-elevated hover:text-eorzea-ivory"
-          >
-            <X className="h-5 w-5" />
-          </button>
         </div>
 
-        {/* Connected Tab Navigation */}
-        <div
-          role="tablist"
-          aria-label="按鍵綁定設定分頁"
-          className="flex items-center border-b border-eorzea-border bg-eorzea-bg/40 px-5 text-sm font-medium"
+        <button
+          type="button"
+          aria-label="關閉按鍵綁定設定視窗"
+          onClick={onClose}
+          className="rounded-lg p-1.5 text-eorzea-muted transition-colors duration-150 hover:bg-eorzea-elevated hover:text-eorzea-ivory"
         >
-          {(
-            [
-              ['notes', '音符鍵位'],
-              ['actions', '功能快捷鍵'],
-              ['transfer', '匯出 / 匯入'],
-            ] as const
-          ).map(([id, label]) => {
-            const active = tab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => {
-                  setTab(id);
-                  setCaptureTarget(null);
-                  setImportAppliedMsg(null);
-                }}
-                className={`border-b-2 px-4 py-2.5 transition-colors duration-150 ${
-                  active
-                    ? 'border-eorzea-gold text-eorzea-goldBright'
-                    : 'border-transparent text-eorzea-muted hover:text-eorzea-ivory'
-                }`}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
+          <X className="h-5 w-5" />
+        </button>
+      </div>
 
-        {/* Tab Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto">
+      {/* Connected Tab Navigation */}
+      <div
+        role="tablist"
+        aria-label="按鍵綁定設定分頁"
+        className="flex items-center border-b border-eorzea-border bg-eorzea-bg/40 px-5 text-sm font-medium"
+      >
+        {(
+          [
+            ['notes', '音符鍵位'],
+            ['actions', '功能快捷鍵'],
+            ['transfer', '匯出 / 匯入'],
+          ] as const
+        ).map(([id, label]) => {
+          const active = tab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => {
+                setTab(id);
+                setCaptureTarget(null);
+                setImportAppliedMsg(null);
+              }}
+              className={`relative px-4 py-2.5 transition-colors duration-150 ${
+                active
+                  ? 'text-eorzea-goldBright'
+                  : 'text-eorzea-muted hover:text-eorzea-ivory'
+              }`}
+            >
+              {label}
+              {active && <TabIndicator layoutId="keybinding-modal-tab" />}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tab Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <m.div
+          key={tab}
+          variants={tabPanelVariants}
+          initial="hidden"
+          animate="visible"
+        >
           {tab === 'notes' && (
             <div className="flex flex-col">
               {/* Top Mode & Template Bar */}
@@ -1362,13 +1366,20 @@ export function KeybindingModal({
               </div>
             </div>
           )}
-        </div>
+        </m.div>
+      </div>
 
-        {/* Inline Status Notice (conflict reassignment / mode switch feedback) */}
+      {/* Inline Status Notice (conflict reassignment / mode switch feedback) */}
+      <AnimatePresence initial={false}>
         {statusNotice && (
-          <div
+          <m.div
+            key="keybinding-status-notice"
             role="status"
-            className={`flex items-center justify-between gap-2 border-t px-5 py-2 text-xs ${
+            variants={bannerVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className={`overflow-hidden border-t text-xs ${
               statusNotice.tone === 'amber'
                 ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
                 : statusNotice.tone === 'emerald'
@@ -1376,47 +1387,49 @@ export function KeybindingModal({
                   : 'border-eorzea-aether/30 bg-eorzea-aether/10 text-eorzea-aether'
             }`}
           >
-            <span>{statusNotice.message}</span>
-            <button
-              type="button"
-              aria-label="關閉提示"
-              onClick={() => setStatusNotice(null)}
-              className="rounded p-0.5 opacity-75 hover:opacity-100"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+            <div className="flex items-center justify-between gap-2 px-5 py-2">
+              <span>{statusNotice.message}</span>
+              <button
+                type="button"
+                aria-label="關閉提示"
+                onClick={() => setStatusNotice(null)}
+                className="rounded p-0.5 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </m.div>
         )}
+      </AnimatePresence>
 
-        {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-eorzea-border bg-eorzea-bg/70 px-5 py-3 text-xs">
-          <span className="text-eorzea-muted">變更會即時儲存於目前瀏覽器</span>
+      {/* Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-eorzea-border bg-eorzea-bg/70 px-5 py-3 text-xs">
+        <span className="text-eorzea-muted">變更會即時儲存於目前瀏覽器</span>
 
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleResetAll}
-              onBlur={() => setConfirmReset(false)}
-              className={`flex items-center gap-1.5 rounded border px-3 py-1.5 font-medium transition-colors duration-150 ${
-                confirmReset
-                  ? 'border-red-500/60 bg-red-500/15 text-red-300'
-                  : 'border-eorzea-border bg-eorzea-surface text-eorzea-muted hover:border-eorzea-gold/60 hover:text-eorzea-ivory'
-              }`}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {confirmReset ? '再次點擊確認重設全部' : '還原預設'}
-            </button>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleResetAll}
+            onBlur={() => setConfirmReset(false)}
+            className={`flex items-center gap-1.5 rounded border px-3 py-1.5 font-medium transition-colors duration-150 ${
+              confirmReset
+                ? 'border-red-500/60 bg-red-500/15 text-red-300'
+                : 'border-eorzea-border bg-eorzea-surface text-eorzea-muted hover:border-eorzea-gold/60 hover:text-eorzea-ivory'
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            {confirmReset ? '再次點擊確認重設全部' : '還原預設'}
+          </button>
 
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded bg-eorzea-gold px-4 py-1.5 font-semibold text-eorzea-bg transition-colors duration-150 hover:bg-eorzea-goldBright"
-            >
-              完成
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded bg-eorzea-gold px-4 py-1.5 font-semibold text-eorzea-bg transition-colors duration-150 hover:bg-eorzea-goldBright"
+          >
+            完成
+          </button>
         </div>
       </div>
-    </div>
+    </AnimatedModal>
   );
 }

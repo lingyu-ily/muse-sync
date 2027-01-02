@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
+import { AnimatePresence, LazyMotion, MotionConfig, domMax, m } from 'motion/react';
 import { LobbyPage } from './pages/LobbyPage.js';
 import { RoomPage } from './pages/RoomPage.js';
+import { pageVariants } from './motion/presets.js';
 
 const NICKNAME_KEY = 'muse-sync-nickname';
 
@@ -51,24 +53,43 @@ export function App() {
     window.history.pushState({}, '', '/');
   };
 
-  if (activeRoomCode) {
-    return (
-      <RoomPage
-        key={activeRoomCode}
-        roomCode={activeRoomCode}
-        nickname={nickname.trim() || '光之吟遊詩人'}
-        initialPassword={roomPassword}
-        onLeave={leaveRoom}
-        onEnterRoom={enterRoom}
-      />
-    );
-  }
-
   return (
-    <LobbyPage
-      nickname={nickname}
-      onChangeNickname={setNickname}
-      onEnterRoom={enterRoom}
-    />
+    <LazyMotion features={domMax} strict>
+      <MotionConfig reducedMotion="user">
+        <AnimatePresence mode="wait" initial={false}>
+          {activeRoomCode ? (
+            <m.div
+              key={`room-${activeRoomCode}`}
+              variants={pageVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+            >
+              <RoomPage
+                roomCode={activeRoomCode}
+                nickname={nickname.trim() || '光之吟遊詩人'}
+                initialPassword={roomPassword}
+                onLeave={leaveRoom}
+                onEnterRoom={enterRoom}
+              />
+            </m.div>
+          ) : (
+            <m.div
+              key="lobby"
+              variants={pageVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+            >
+              <LobbyPage
+                nickname={nickname}
+                onChangeNickname={setNickname}
+                onEnterRoom={enterRoom}
+              />
+            </m.div>
+          )}
+        </AnimatePresence>
+      </MotionConfig>
+    </LazyMotion>
   );
 }
